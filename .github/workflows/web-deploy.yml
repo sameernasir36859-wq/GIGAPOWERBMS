@@ -1,0 +1,108 @@
+name: Web Dashboard Build & Firebase Hosting Deploy
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'public/**'
+      - 'index.html'
+      - 'vite.config.ts'
+      - 'tsconfig.json'
+      - 'package.json'
+      - 'bun.lock'
+      - 'firebase.json'
+      - 'firebase-applet-config.json'
+      - '.firebaserc'
+      - 'scripts/generate-dashboard-manifest.mjs'
+      - 'scripts/verify-repo-security.sh'
+      - '.github/workflows/web-deploy.yml'
+  workflow_dispatch:
+    inputs:
+      deploy_hosting:
+        description: 'Deploy built dist/ bundle to Firebase Hosting (requires FIREBASE_SERVICE_ACCOUNT secret)'
+        required: true
+        default: true
+        type: boolean
+      hosting_channel:
+        description: 'Target Firebase Hosting channel (use "live" for production or a preview channel name)'
+        required: false
+        default: 'live'
+        type: string
+
+concurrency:
+  group: gigapowerbms-web-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-deploy:
+    name: Validate, Build & Deploy Web Dashboard
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify repository contains no committed secrets
+        run: bash scripts/verify-repo-security.sh
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.5'
+
+      - name: Set up Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install dependencies from bun.lock
+        run: bun install --frozen-lockfile
+
+      - name: Type-check Web Dashboard
+        run: bun run lint
+
+      - name: Build production Web Dashboard
+        env:
+          VITE_FIREBASE_DATABASE_URL: ${{ vars.VITE_FIREBASE_DATABASE_URL || 'https://gen-lang-client-0588372091-default-rtdb.asia-southeast1.firebasedatabase.app' }}
+          VITE_FIREBASE_VAPID_KEY: ${{ vars.VITE_FIREBASE_VAPID_KEY || '' }}
+        run: bun run build
+
+      - name: Generate Android-compatible live dashboard manifest
+        run: node scripts/generate-dashboard-manifest.mjs
+
+      - name: Validate built dist/ bundle
+        run: |
+          test -f dist/index.html
+          test -f dist/dashboard-manifest.json
+          echo "Verified dist/index.html and dist/dashboard-manifest.json"
+          ls -lh dist/
+
+      - name: Upload built dist/ artifact for rollback/audit
+        uses: actions/upload-artifact@v4
+        with:
+          name: gigapowerbms-web-dist-${{ github.sha }}
+          path: dist/
+          retention-days: 30
+
+      - name: Check Firebase Hosting secret
+        id: fb_check
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+        run: |
+          if [ -n "${FIREBASE_SERVICE_ACCOUNT}" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::FIREBASE_SERVICE_ACCOUNT secret not configured yet. Build validated and artifact uploaded; Firebase Hosting deployment skipped."
+          fi
+
+      - name: Deploy to Firebase Hosting (gen-lang-client-0588372091)
+        if: steps.fb_check.outputs.configured == 'true' && (github.event_name == 'push' || inputs.deploy_hosting == true)
+        uses: FirebaseExtended/action-hosting-deploy@v0
+        with:
+          repoToken: ${{ secrets.GITHUB_TOKEN }}
+          firebaseServiceAccount: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          projectId: gen-lang-client-0588372091
+          channelId: ${{ inputs.hosting_channel || 'live' }}

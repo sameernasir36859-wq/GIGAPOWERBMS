@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Solar Sun Arc -->
+    <path
+        android:fillColor="#F59E0B"
+        android:pathData="M54,28A12,12 0 1,0 54,52A12,12 0 1,0 54,28Z" />
+    <!-- Telemetry / Cyan Energy Arc -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#06B6D4"
+        android:strokeWidth="6"
+        android:strokeLineCap="round"
+        android:pathData="M30,58A25,25 0 0,0 78,58" />
+    <!-- Battery Core Bar -->
+    <path
+        android:fillColor="#10B981"
+        android:pathData="M38,67h32a3,3 0 0,1 3,3v8a3,3 0 0,1 -3,3h-32a3,3 0 0,1 -3,-3v-8a3,3 0 0,1 3,-3z" />
+</vector>

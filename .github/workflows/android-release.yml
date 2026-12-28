@@ -1,0 +1,488 @@
+name: Android Build & Release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'android-app/**'
+      - '.github/workflows/android-release.yml'
+      - 'scripts/bump-android-version.sh'
+      - 'scripts/verify-repo-security.sh'
+  workflow_dispatch:
+    inputs:
+      version_name:
+        description: 'Semantic version name (e.g. 1.0.1, 1.1.0, 2.0.0). Leave empty to keep current version.properties value.'
+        required: false
+        type: string
+      publish_release:
+        description: 'Increment versionCode and publish a signed GitHub Release (requires original signing secrets and expected cert SHA-256)'
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+# Single repository-wide group prevents simultaneous Android release runs across any ref/dispatch.
+concurrency:
+  group: gigapowerbms-android-release
+  cancel-in-progress: false
+
+jobs:
+  validate-and-build:
+    name: Build, Test & Verify Android APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    env:
+      EXPECTED_PACKAGE_NAME: com.solarwatch.bmspro
+      GOOGLE_SERVICES_FILE: android-app/app/google-services.json
+      KEYSTORE_FILE: ${{ runner.temp }}/gigapowerbms-release.jks
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify repository contains no committed secrets or keystores
+        run: bash scripts/verify-repo-security.sh
+
+      - name: Validate required release secrets before modifying version or building
+        id: signing
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PUBLISH_RELEASE: ${{ inputs.publish_release }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_EXPECTED_CERT_SHA256: ${{ secrets.ANDROID_EXPECTED_CERT_SHA256 }}
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+        run: |
+          set -euo pipefail
+
+          IS_RELEASE_RUN=false
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ "${PUBLISH_RELEASE}" = "true" ]; then
+            IS_RELEASE_RUN=true
+          fi
+
+          HAS_SIGNING_SECRETS=true
+          if [ -z "${ANDROID_KEYSTORE_BASE64}" ] || \
+             [ -z "${ANDROID_KEYSTORE_PASSWORD}" ] || \
+             [ -z "${ANDROID_KEY_ALIAS}" ] || \
+             [ -z "${ANDROID_KEY_PASSWORD}" ]; then
+            HAS_SIGNING_SECRETS=false
+          fi
+
+          HAS_EXPECTED_CERT=false
+          if [ -n "${ANDROID_EXPECTED_CERT_SHA256}" ]; then
+            NORM_CERT="$(printf '%s' "${ANDROID_EXPECTED_CERT_SHA256}" | tr -d '[:space:]:' | tr '[:upper:]' '[:lower:]')"
+            if ! printf '%s' "${NORM_CERT}" | grep -Eq '^[0-9a-f]{64}$'; then
+              echo "::error::ANDROID_EXPECTED_CERT_SHA256 must be a valid 64-character hex SHA-256 fingerprint."
+              exit 1
+            fi
+            HAS_EXPECTED_CERT=true
+          fi
+
+          if [ "${IS_RELEASE_RUN}" = "true" ]; then
+            MISSING=()
+            [ -z "${ANDROID_KEYSTORE_BASE64}" ] && MISSING+=("ANDROID_KEYSTORE_BASE64")
+            [ -z "${ANDROID_KEYSTORE_PASSWORD}" ] && MISSING+=("ANDROID_KEYSTORE_PASSWORD")
+            [ -z "${ANDROID_KEY_ALIAS}" ] && MISSING+=("ANDROID_KEY_ALIAS")
+            [ -z "${ANDROID_KEY_PASSWORD}" ] && MISSING+=("ANDROID_KEY_PASSWORD")
+            [ -z "${GOOGLE_SERVICES_JSON_BASE64}" ] && MISSING+=("GOOGLE_SERVICES_JSON_BASE64")
+            [ "${HAS_EXPECTED_CERT}" != "true" ] && MISSING+=("ANDROID_EXPECTED_CERT_SHA256")
+
+            if [ "${#MISSING[@]}" -gt 0 ]; then
+              echo "::error::Release publication aborted BEFORE incrementing versionCode. Missing required secret(s): ${MISSING[*]}. Refusing to generate an incompatible signing key."
+              exit 1
+            fi
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "is_release=true" >> "$GITHUB_OUTPUT"
+            echo "All required release secrets are present (values never logged)."
+          elif [ "${HAS_SIGNING_SECRETS}" = "true" ] && [ "${HAS_EXPECTED_CERT}" = "true" ]; then
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "is_release=false" >> "$GITHUB_OUTPUT"
+            echo "Original signing secrets present; running signed build verification (no release publication)."
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "is_release=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Signing secrets not configured; running DEBUG VALIDATION ONLY (not a production release)."
+          fi
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Set up Android SDK 35
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platforms;android-35 build-tools;35.0.0'
+
+      - name: Make Gradle wrapper executable
+        run: chmod +x android-app/gradlew
+
+      - name: Decode genuine google-services.json into app folder
+        env:
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+          IS_RELEASE: ${{ steps.signing.outputs.is_release }}
+        run: |
+          set -euo pipefail
+          if [ -n "${GOOGLE_SERVICES_JSON_BASE64}" ]; then
+            if ! printf '%s' "${GOOGLE_SERVICES_JSON_BASE64}" | base64 --decode > "${GOOGLE_SERVICES_FILE}"; then
+              rm -f "${GOOGLE_SERVICES_FILE}"
+              echo "::error::Failed to base64-decode GOOGLE_SERVICES_JSON_BASE64."
+              exit 1
+            fi
+            if [ ! -s "${GOOGLE_SERVICES_FILE}" ]; then
+              rm -f "${GOOGLE_SERVICES_FILE}"
+              echo "::error::Decoded google-services.json is empty."
+              exit 1
+            fi
+            if grep -qE "REPLACE_WITH_|YOUR_" "${GOOGLE_SERVICES_FILE}"; then
+              rm -f "${GOOGLE_SERVICES_FILE}"
+              echo "::error::Decoded google-services.json contains template placeholders. Provide the genuine Firebase Console file."
+              exit 1
+            fi
+            echo "Genuine google-services.json decoded into ${GOOGLE_SERVICES_FILE} (contents never logged)."
+          elif [ "${IS_RELEASE}" = "true" ]; then
+            echo "::error::GOOGLE_SERVICES_JSON_BASE64 is required for release builds."
+            exit 1
+          else
+            echo "::warning::GOOGLE_SERVICES_JSON_BASE64 not configured; running debug validation without Google Services plugin."
+          fi
+
+      - name: Decode original release keystore into runner temp storage
+        if: steps.signing.outputs.signed == 'true'
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          if ! printf '%s' "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${KEYSTORE_FILE}"; then
+            rm -f "${KEYSTORE_FILE}"
+            echo "::error::Failed to base64-decode ANDROID_KEYSTORE_BASE64."
+            exit 1
+          fi
+          if [ ! -s "${KEYSTORE_FILE}" ]; then
+            rm -f "${KEYSTORE_FILE}"
+            echo "::error::Decoded keystore file is empty."
+            exit 1
+          fi
+          chmod 600 "${KEYSTORE_FILE}"
+          echo "Original release keystore decoded into runner temp storage (contents never logged)."
+
+      - name: Verify existing tags/releases and resolve version metadata
+        id: version
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          INPUT_VERSION_NAME: ${{ inputs.version_name }}
+          IS_RELEASE: ${{ steps.signing.outputs.is_release }}
+        run: |
+          set -euo pipefail
+
+          CURRENT_CODE="$(grep '^VERSION_CODE=' android-app/version.properties | cut -d'=' -f2 | tr -d '[:space:]')"
+          CURRENT_NAME="$(grep '^VERSION_NAME=' android-app/version.properties | cut -d'=' -f2 | tr -d '[:space:]')"
+
+          if ! [[ "${CURRENT_CODE}" =~ ^[0-9]+$ ]] || (( CURRENT_CODE < 1 )); then
+            echo "::error::Invalid VERSION_CODE '${CURRENT_CODE}' in android-app/version.properties."
+            exit 1
+          fi
+
+          if ! [[ "${CURRENT_NAME}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Invalid VERSION_NAME '${CURRENT_NAME}' in android-app/version.properties."
+            exit 1
+          fi
+
+          # Collect maximum versionCode across ALL existing git tags and published GitHub Releases.
+          git fetch --tags --force
+          MAX_EXISTING_CODE=0
+
+          while IFS= read -r tag; do
+            [ -z "${tag}" ] && continue
+            if [[ "${tag}" =~ \+([0-9]+)$ ]]; then
+              TAG_CODE="${BASH_REMATCH[1]}"
+              if (( TAG_CODE > MAX_EXISTING_CODE )); then
+                MAX_EXISTING_CODE="${TAG_CODE}"
+              fi
+            fi
+          done < <(git tag -l)
+
+          if [ "${IS_RELEASE}" = "true" ]; then
+            RELEASES_JSON="$(gh api "repos/${REPO}/releases" --paginate --slurp)"
+          else
+            RELEASES_JSON="$(gh api "repos/${REPO}/releases" --paginate --slurp 2>/dev/null || echo '[[]]')"
+          fi
+          REL_MAX_CODE="$(printf '%s' "${RELEASES_JSON}" | jq -r '
+            [ .[][] | (
+                ((.body // "") | [scan("versionCode\\s*=\\s*([0-9]+)") | .[0] | tonumber]) +
+                ((.tag_name // "") | [scan("\\+([0-9]+)$") | .[0] | tonumber])
+              )[] ] | if length > 0 then max else 0 end
+          ')"
+          if [[ "${REL_MAX_CODE}" =~ ^[0-9]+$ ]] && (( REL_MAX_CODE > MAX_EXISTING_CODE )); then
+            MAX_EXISTING_CODE="${REL_MAX_CODE}"
+          fi
+
+          echo "Current version.properties: versionName=${CURRENT_NAME}, versionCode=${CURRENT_CODE}"
+          echo "Highest existing tag/release versionCode: ${MAX_EXISTING_CODE}"
+
+          if [ "${IS_RELEASE}" = "true" ]; then
+            if (( CURRENT_CODE < MAX_EXISTING_CODE )); then
+              echo "::error::version.properties VERSION_CODE (${CURRENT_CODE}) is LOWER than an existing published release/tag (${MAX_EXISTING_CODE}). Aborting safely."
+              exit 1
+            fi
+
+            TARGET_CODE=$(( CURRENT_CODE + 1 ))
+            if (( TARGET_CODE <= MAX_EXISTING_CODE )); then
+              echo "::error::Proposed VERSION_CODE (${TARGET_CODE}) is not strictly higher than highest existing release/tag (${MAX_EXISTING_CODE}). Aborting safely."
+              exit 1
+            fi
+
+            if [ -n "${INPUT_VERSION_NAME}" ]; then
+              if ! [[ "${INPUT_VERSION_NAME}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                echo "::error::Requested version_name '${INPUT_VERSION_NAME}' must follow SemVer MAJOR.MINOR.PATCH."
+                exit 1
+              fi
+              TARGET_NAME="${INPUT_VERSION_NAME}"
+            else
+              TARGET_NAME="${CURRENT_NAME}"
+            fi
+
+            TARGET_TAG="v${TARGET_NAME}+${TARGET_CODE}"
+
+            if git rev-parse -q --verify "refs/tags/${TARGET_TAG}" >/dev/null 2>&1; then
+              echo "::error::Git tag '${TARGET_TAG}' already exists. Aborting safely to avoid overwriting or reusing a release."
+              exit 1
+            fi
+
+            TAG_EXISTS_IN_RELEASES="$(printf '%s' "${RELEASES_JSON}" | jq -r --arg t "${TARGET_TAG}" '
+              [ .[][] | select(.tag_name == $t) ] | length
+            ')"
+            if (( TAG_EXISTS_IN_RELEASES > 0 )); then
+              echo "::error::GitHub Release with tag '${TARGET_TAG}' already exists. Aborting safely."
+              exit 1
+            fi
+
+            # All secret & uniqueness gates passed — bump version.properties locally for the build.
+            # It is NOT committed or pushed unless tests, release build, and APK verification succeed.
+            bash scripts/bump-android-version.sh "${TARGET_NAME}"
+
+            VCODE="$(grep '^VERSION_CODE=' android-app/version.properties | cut -d'=' -f2 | tr -d '[:space:]')"
+            VNAME="$(grep '^VERSION_NAME=' android-app/version.properties | cut -d'=' -f2 | tr -d '[:space:]')"
+            if [ "${VCODE}" != "${TARGET_CODE}" ] || [ "${VNAME}" != "${TARGET_NAME}" ]; then
+              echo "::error::version.properties verification mismatch after bump (got ${VNAME}/${VCODE}, expected ${TARGET_NAME}/${TARGET_CODE})."
+              exit 1
+            fi
+          else
+            VCODE="${CURRENT_CODE}"
+            VNAME="${CURRENT_NAME}"
+            TARGET_TAG="v${VNAME}+${VCODE}"
+          fi
+
+          echo "code=${VCODE}" >> "$GITHUB_OUTPUT"
+          echo "name=${VNAME}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TARGET_TAG}" >> "$GITHUB_OUTPUT"
+          echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+          echo "Resolved build version: versionName=${VNAME}, versionCode=${VCODE}, tag=${TARGET_TAG}"
+
+      - name: Run Android unit tests
+        working-directory: android-app
+        env:
+          GIGAPOWER_GITHUB_REPO: ${{ github.repository }}
+        run: ./gradlew testDebugUnitTest --stacktrace
+
+      - name: Build Debug Validation APK (NOT a production release)
+        if: steps.signing.outputs.signed != 'true'
+        working-directory: android-app
+        env:
+          GIGAPOWER_GITHUB_REPO: ${{ github.repository }}
+        run: ./gradlew assembleDebug --stacktrace
+
+      - name: Build Signed Release APK
+        if: steps.signing.outputs.signed == 'true'
+        working-directory: android-app
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ env.KEYSTORE_FILE }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          GIGAPOWER_GITHUB_REPO: ${{ github.repository }}
+        run: ./gradlew assembleRelease --stacktrace
+
+      - name: Verify signed Release APK package identity, version, and signing certificate SHA-256
+        id: verify_apk
+        if: steps.signing.outputs.signed == 'true'
+        env:
+          EXPECTED_CERT_SHA256: ${{ secrets.ANDROID_EXPECTED_CERT_SHA256 }}
+          EXPECTED_VERSION_CODE: ${{ steps.version.outputs.code }}
+          EXPECTED_VERSION_NAME: ${{ steps.version.outputs.name }}
+        run: |
+          set -euo pipefail
+          SRC_APK="android-app/app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "${SRC_APK}" ]; then
+            echo "::error::Expected release APK not found at ${SRC_APK}."
+            exit 1
+          fi
+
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          BT_DIR="${SDK_ROOT}/build-tools/35.0.0"
+          if [ ! -d "${BT_DIR}" ]; then
+            BT_DIR="$(find "${SDK_ROOT}/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+          fi
+
+          AAPT2="${BT_DIR}/aapt2"
+          APKSIGNER="${BT_DIR}/apksigner"
+          if [ ! -x "${AAPT2}" ] || [ ! -x "${APKSIGNER}" ]; then
+            echo "::error::Required Android SDK verification tools (aapt2/apksigner) not found in ${BT_DIR}."
+            exit 1
+          fi
+
+          # 1. Verify package name, versionCode, and versionName inside the compiled APK.
+          BADGING="$("${AAPT2}" dump badging "${SRC_APK}")"
+          PKG_LINE="$(printf '%s\n' "${BADGING}" | grep -m1 '^package: ' || true)"
+          ACTUAL_PKG="$(printf '%s' "${PKG_LINE}" | sed -n "s/.*name='\([^']*\)'.*/\1/p")"
+          ACTUAL_VCODE="$(printf '%s' "${PKG_LINE}" | sed -n "s/.*versionCode='\([^']*\)'.*/\1/p")"
+          ACTUAL_VNAME="$(printf '%s' "${PKG_LINE}" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p")"
+
+          echo "APK identity: package=${ACTUAL_PKG}, versionName=${ACTUAL_VNAME}, versionCode=${ACTUAL_VCODE}"
+
+          if [ "${ACTUAL_PKG}" != "${EXPECTED_PACKAGE_NAME}" ]; then
+            echo "::error::APK package mismatch: expected '${EXPECTED_PACKAGE_NAME}', got '${ACTUAL_PKG}'."
+            exit 1
+          fi
+          if [ "${ACTUAL_VCODE}" != "${EXPECTED_VERSION_CODE}" ]; then
+            echo "::error::APK versionCode mismatch: expected '${EXPECTED_VERSION_CODE}', got '${ACTUAL_VCODE}'."
+            exit 1
+          fi
+          if [ "${ACTUAL_VNAME}" != "${EXPECTED_VERSION_NAME}" ]; then
+            echo "::error::APK versionName mismatch: expected '${EXPECTED_VERSION_NAME}', got '${ACTUAL_VNAME}'."
+            exit 1
+          fi
+
+          # 2. Verify cryptographic APK signature validity and exact certificate SHA-256 match.
+          CERT_OUTPUT="$("${APKSIGNER}" verify --print-certs "${SRC_APK}")"
+          ACTUAL_CERT_SHA256="$(printf '%s\n' "${CERT_OUTPUT}" \
+            | grep -im1 'certificate SHA-256 digest:' \
+            | sed 's/.*digest:[[:space:]]*//' \
+            | tr -d '[:space:]:' \
+            | tr '[:upper:]' '[:lower:]')"
+          NORM_EXPECTED_SHA256="$(printf '%s' "${EXPECTED_CERT_SHA256}" | tr -d '[:space:]:' | tr '[:upper:]' '[:lower:]')"
+
+          if [ -z "${ACTUAL_CERT_SHA256}" ]; then
+            echo "::error::Unable to extract signing certificate SHA-256 from built APK."
+            exit 1
+          fi
+
+          if [ "${ACTUAL_CERT_SHA256}" != "${NORM_EXPECTED_SHA256}" ]; then
+            echo "::error::APK signing certificate SHA-256 mismatch! Refusing to upload or publish an incompatible APK."
+            exit 1
+          fi
+
+          echo "cert_sha256=${ACTUAL_CERT_SHA256}" >> "$GITHUB_OUTPUT"
+          echo "verified=true" >> "$GITHUB_OUTPUT"
+          echo "Verified release APK package identity, version metadata, and original signing certificate SHA-256."
+
+      - name: Package verified Release APK & SHA-256 checksum
+        id: pkg_release
+        if: steps.signing.outputs.signed == 'true' && steps.verify_apk.outputs.verified == 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p release-out
+          VNAME="${{ steps.version.outputs.name }}"
+          VCODE="${{ steps.version.outputs.code }}"
+          OUT_APK="release-out/GIGAPOWERBMS-v${VNAME}-${VCODE}-release.apk"
+          cp "android-app/app/build/outputs/apk/release/app-release.apk" "${OUT_APK}"
+          (cd release-out && sha256sum "$(basename "${OUT_APK}")" > "$(basename "${OUT_APK}").sha256")
+          echo "apk_path=${OUT_APK}" >> "$GITHUB_OUTPUT"
+          echo "sha_path=${OUT_APK}.sha256" >> "$GITHUB_OUTPUT"
+          ls -lh release-out/
+
+      - name: Package Debug Validation APK (NOT a production release) & SHA-256 checksum
+        if: steps.signing.outputs.signed != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p debug-validation-out
+          VNAME="${{ steps.version.outputs.name }}"
+          VCODE="${{ steps.version.outputs.code }}"
+          OUT_APK="debug-validation-out/GIGAPOWERBMS-v${VNAME}-${VCODE}-DEBUG-VALIDATION-NOT-FOR-PRODUCTION.apk"
+          cp "android-app/app/build/outputs/apk/debug/app-debug.apk" "${OUT_APK}"
+          (cd debug-validation-out && sha256sum "$(basename "${OUT_APK}")" > "$(basename "${OUT_APK}").sha256")
+          ls -lh debug-validation-out/
+
+      - name: Upload verified Signed Release APK artifact
+        if: steps.signing.outputs.signed == 'true' && steps.verify_apk.outputs.verified == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: gigapowerbms-android-release-v${{ steps.version.outputs.name }}-${{ steps.version.outputs.code }}
+          path: release-out/*
+          retention-days: 90
+
+      - name: Upload Debug Validation APK artifact (NOT a production release)
+        if: steps.signing.outputs.signed != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: DEBUG-VALIDATION-ONLY-gigapowerbms-v${{ steps.version.outputs.name }}-${{ steps.version.outputs.code }}
+          path: debug-validation-out/*
+          retention-days: 14
+
+      - name: Commit bumped version.properties (verified release runs only)
+        id: commit_version
+        if: success() && steps.signing.outputs.is_release == 'true' && steps.signing.outputs.signed == 'true' && steps.verify_apk.outputs.verified == 'true'
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add android-app/version.properties
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(android): bump version to v${{ steps.version.outputs.name }} (code ${{ steps.version.outputs.code }}) [skip ci]"
+            git push origin HEAD:main
+          fi
+          echo "release_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Publish verified versioned GitHub Release
+        if: success() && steps.signing.outputs.is_release == 'true' && steps.signing.outputs.signed == 'true' && steps.verify_apk.outputs.verified == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          target_commitish: ${{ steps.commit_version.outputs.release_sha }}
+          name: GIGAPOWERBMS v${{ steps.version.outputs.name }} (Build ${{ steps.version.outputs.code }})
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          body: |
+            ## GIGAPOWERBMS Android Release
+            - **Package Name:** `${{ env.EXPECTED_PACKAGE_NAME }}`
+            - **Version Name:** `${{ steps.version.outputs.name }}`
+            - **Version Code:** `${{ steps.version.outputs.code }}`
+            - **Release Date:** `${{ steps.version.outputs.date }}`
+            - **Commit:** `${{ steps.commit_version.outputs.release_sha }}`
+            - **Signing Verification:** Passed (`apksigner` SHA-256 matched expected original release certificate)
+            - **Verification:** Signed with the original release keystore and unit tests passed. Verify the accompanying `.sha256` file before manual sideloading.
+            - **In-App Update Metadata:** `versionCode=${{ steps.version.outputs.code }};versionName=${{ steps.version.outputs.name }}`
+          files: |
+            ${{ steps.pkg_release.outputs.apk_path }}
+            ${{ steps.pkg_release.outputs.sha_path }}
+
+      - name: Cleanup temporary credentials and decoded config
+        if: always()
+        run: |
+          set +e
+          for f in "${KEYSTORE_FILE}" "${GOOGLE_SERVICES_FILE}"; do
+            if [ -f "$f" ]; then
+              if command -v shred >/dev/null 2>&1; then
+                shred -u -z "$f" >/dev/null 2>&1 || rm -f "$f"
+              else
+                rm -f "$f"
+              fi
+              echo "Removed temporary file: $f"
+            fi
+          done
+          if [ -f "${KEYSTORE_FILE}" ] || [ -f "${GOOGLE_SERVICES_FILE}" ]; then
+            echo "::error::Temporary credential cleanup failed!"
+            exit 1
+          fi
+          echo "Temporary credential cleanup verified complete."

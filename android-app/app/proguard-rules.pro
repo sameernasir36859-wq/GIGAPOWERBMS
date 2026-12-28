@@ -1,0 +1,3 @@
+-keep class com.solarwatch.bmspro.protocol.** { *; }
+-keep class com.solarwatch.bmspro.sync.** { *; }
+-dontwarn com.google.firebase.**
