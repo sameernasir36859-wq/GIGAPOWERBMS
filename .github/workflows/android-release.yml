@@ -1,3 +1,4 @@
+
 name: Android Build & Release
 
 on:
@@ -23,7 +24,6 @@ on:
 permissions:
   contents: write
 
-# Single repository-wide group prevents simultaneous Android release runs across any ref/dispatch.
 concurrency:
   group: gigapowerbms-android-release
   cancel-in-progress: false
@@ -198,7 +198,6 @@ jobs:
             exit 1
           fi
 
-          # Collect maximum versionCode across ALL existing git tags and published GitHub Releases.
           git fetch --tags --force
           MAX_EXISTING_CODE=0
 
@@ -217,12 +216,14 @@ jobs:
           else
             RELEASES_JSON="$(gh api "repos/${REPO}/releases" --paginate --slurp 2>/dev/null || echo '[[]]')"
           fi
+
           REL_MAX_CODE="$(printf '%s' "${RELEASES_JSON}" | jq -r '
             [ .[][] | (
                 ((.body // "") | [scan("versionCode\\s*=\\s*([0-9]+)") | .[0] | tonumber]) +
                 ((.tag_name // "") | [scan("\\+([0-9]+)$") | .[0] | tonumber])
               )[] ] | if length > 0 then max else 0 end
           ')"
+
           if [[ "${REL_MAX_CODE}" =~ ^[0-9]+$ ]] && (( REL_MAX_CODE > MAX_EXISTING_CODE )); then
             MAX_EXISTING_CODE="${REL_MAX_CODE}"
           fi
@@ -262,17 +263,17 @@ jobs:
             TAG_EXISTS_IN_RELEASES="$(printf '%s' "${RELEASES_JSON}" | jq -r --arg t "${TARGET_TAG}" '
               [ .[][] | select(.tag_name == $t) ] | length
             ')"
+
             if (( TAG_EXISTS_IN_RELEASES > 0 )); then
               echo "::error::GitHub Release with tag '${TARGET_TAG}' already exists. Aborting safely."
               exit 1
             fi
 
-            # All secret & uniqueness gates passed — bump version.properties locally for the build.
-            # It is NOT committed or pushed unless tests, release build, and APK verification succeed.
             bash scripts/bump-android-version.sh "${TARGET_NAME}"
 
             VCODE="$(grep '^VERSION_CODE=' android-app/version.properties | cut -d'=' -f2 | tr -d '[:space:]')"
             VNAME="$(grep '^VERSION_NAME=' android-app/version.properties | cut -d'=' -f2 | tr -d '[:space:]')"
+
             if [ "${VCODE}" != "${TARGET_CODE}" ] || [ "${VNAME}" != "${TARGET_NAME}" ]; then
               echo "::error::version.properties verification mismatch after bump (got ${VNAME}/${VCODE}, expected ${TARGET_NAME}/${TARGET_CODE})."
               exit 1
@@ -289,7 +290,7 @@ jobs:
           echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
           echo "Resolved build version: versionName=${VNAME}, versionCode=${VCODE}, tag=${TARGET_TAG}"
 
-        - name: Run Android unit tests
+      - name: Run Android unit tests
         working-directory: android-app
         env:
           GIGAPOWER_GITHUB_REPO: ${{ github.repository }}
@@ -300,11 +301,16 @@ jobs:
         working-directory: android-app
         run: |
           echo "=== JUnit test failure details ==="
-          cat app/build/test-results/testDebugUnitTest/*.xml
-        working-directory: android-app
-        env:
-          GIGAPOWER_GITHUB_REPO: ${{ github.repository }}
-        run: ./gradlew testDebugUnitTest --stacktrace
+          shopt -s nullglob
+          files=(app/build/test-results/testDebugUnitTest/*.xml)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "No JUnit XML test reports were generated."
+            exit 0
+          fi
+          for file in "${files[@]}"; do
+            echo "===== ${file} ====="
+            cat "${file}"
+          done
 
       - name: Build Debug Validation APK (NOT a production release)
         if: steps.signing.outputs.signed != 'true'
@@ -334,6 +340,7 @@ jobs:
         run: |
           set -euo pipefail
           SRC_APK="android-app/app/build/outputs/apk/release/app-release.apk"
+
           if [ ! -f "${SRC_APK}" ]; then
             echo "::error::Expected release APK not found at ${SRC_APK}."
             exit 1
@@ -341,18 +348,19 @@ jobs:
 
           SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
           BT_DIR="${SDK_ROOT}/build-tools/35.0.0"
+
           if [ ! -d "${BT_DIR}" ]; then
             BT_DIR="$(find "${SDK_ROOT}/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
           fi
 
           AAPT2="${BT_DIR}/aapt2"
           APKSIGNER="${BT_DIR}/apksigner"
+
           if [ ! -x "${AAPT2}" ] || [ ! -x "${APKSIGNER}" ]; then
             echo "::error::Required Android SDK verification tools (aapt2/apksigner) not found in ${BT_DIR}."
             exit 1
           fi
 
-          # 1. Verify package name, versionCode, and versionName inside the compiled APK.
           BADGING="$("${AAPT2}" dump badging "${SRC_APK}")"
           PKG_LINE="$(printf '%s\n' "${BADGING}" | grep -m1 '^package: ' || true)"
           ACTUAL_PKG="$(printf '%s' "${PKG_LINE}" | sed -n "s/.*name='\([^']*\)'.*/\1/p")"
@@ -365,22 +373,24 @@ jobs:
             echo "::error::APK package mismatch: expected '${EXPECTED_PACKAGE_NAME}', got '${ACTUAL_PKG}'."
             exit 1
           fi
+
           if [ "${ACTUAL_VCODE}" != "${EXPECTED_VERSION_CODE}" ]; then
             echo "::error::APK versionCode mismatch: expected '${EXPECTED_VERSION_CODE}', got '${ACTUAL_VCODE}'."
             exit 1
           fi
+
           if [ "${ACTUAL_VNAME}" != "${EXPECTED_VERSION_NAME}" ]; then
             echo "::error::APK versionName mismatch: expected '${EXPECTED_VERSION_NAME}', got '${ACTUAL_VNAME}'."
             exit 1
           fi
 
-          # 2. Verify cryptographic APK signature validity and exact certificate SHA-256 match.
           CERT_OUTPUT="$("${APKSIGNER}" verify --print-certs "${SRC_APK}")"
           ACTUAL_CERT_SHA256="$(printf '%s\n' "${CERT_OUTPUT}" \
             | grep -im1 'certificate SHA-256 digest:' \
             | sed 's/.*digest:[[:space:]]*//' \
             | tr -d '[:space:]:' \
             | tr '[:upper:]' '[:lower:]')"
+
           NORM_EXPECTED_SHA256="$(printf '%s' "${EXPECTED_CERT_SHA256}" | tr -d '[:space:]:' | tr '[:upper:]' '[:lower:]')"
 
           if [ -z "${ACTUAL_CERT_SHA256}" ]; then
@@ -492,8 +502,10 @@ jobs:
               echo "Removed temporary file: $f"
             fi
           done
+
           if [ -f "${KEYSTORE_FILE}" ] || [ -f "${GOOGLE_SERVICES_FILE}" ]; then
             echo "::error::Temporary credential cleanup failed!"
             exit 1
           fi
+
           echo "Temporary credential cleanup verified complete."
