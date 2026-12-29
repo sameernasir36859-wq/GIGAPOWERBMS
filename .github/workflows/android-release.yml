@@ -37,7 +37,7 @@ jobs:
     env:
       EXPECTED_PACKAGE_NAME: com.solarwatch.bmspro
       GOOGLE_SERVICES_FILE: android-app/app/google-services.json
-      KEYSTORE_FILE: ${{ runner.temp }}/gigapowerbms-release.jks
+      KEYSTORE_FILE: ${{ github.workspace }}/gigapowerbms-release.jks
 
     steps:
       - name: Checkout repository
