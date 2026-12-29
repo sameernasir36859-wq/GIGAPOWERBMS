@@ -53,7 +53,10 @@ enum class CredentialErrorCategory {
 data class CredentialFailureInfo(
     val category: CredentialErrorCategory,
     val typeName: String?,
+    val providerType: String? = null,
+    val errorCode: String? = null,
     val rawMessage: String?,
+    val flowName: String? = null,
     val userMessage: String
 )
 
@@ -63,6 +66,8 @@ data class CredentialFailureInfo(
  */
 object GoogleSignInErrorMapper {
     const val EXPECTED_PROJECT_ID = "gen-lang-client-0588372091"
+    private val BRACKET_CODE_REGEX = Regex("""\[(\d{3,6})]""")
+    private val PREFIX_CODE_REGEX = Regex("""\b(\d{1,5}):\s""")
 
     fun validateWebClientId(rawClientId: String?): String? {
         val trimmed = rawClientId?.trim().orEmpty()
@@ -78,8 +83,19 @@ object GoogleSignInErrorMapper {
         return null
     }
 
-    fun classifyCredentialError(typeName: String?, rawMessage: String?): CredentialErrorCategory {
-        val lower = rawMessage?.lowercase().orEmpty()
+    fun extractProviderErrorCode(rawMessage: String?): String? {
+        if (rawMessage.isNullOrBlank()) return null
+        BRACKET_CODE_REGEX.find(rawMessage)?.groupValues?.getOrNull(1)?.let { return it }
+        PREFIX_CODE_REGEX.find(rawMessage)?.groupValues?.getOrNull(1)?.let { return it }
+        return null
+    }
+
+    fun classifyCredentialError(
+        typeName: String?,
+        rawMessage: String?,
+        providerType: String? = null
+    ): CredentialErrorCategory {
+        val lower = "${rawMessage.orEmpty()} ${providerType.orEmpty()}".lowercase()
         val type = typeName.orEmpty()
 
         // Check specific configuration / Play Services codes FIRST, because Play Services
@@ -155,8 +171,12 @@ object GoogleSignInErrorMapper {
         return CredentialErrorCategory.OTHER
     }
 
-    fun shouldAttemptFallback(typeName: String?, rawMessage: String?): Boolean {
-        return when (classifyCredentialError(typeName, rawMessage)) {
+    fun shouldAttemptFallback(
+        typeName: String?,
+        rawMessage: String?,
+        providerType: String? = null
+    ): Boolean {
+        return when (classifyCredentialError(typeName, rawMessage, providerType)) {
             CredentialErrorCategory.NO_USABLE_CREDENTIAL,
             CredentialErrorCategory.PROVIDER_UNAVAILABLE,
             CredentialErrorCategory.OTHER -> true
@@ -167,58 +187,90 @@ object GoogleSignInErrorMapper {
         }
     }
 
-    fun mapAuthError(errorCode: String?, rawMessage: String?): String {
+    fun mapAuthError(
+        errorCode: String?,
+        rawMessage: String?,
+        exceptionClass: String? = null
+    ): String {
         val cleanMsg = rawMessage?.trim().orEmpty()
+        val diagParts = buildList {
+            if (!exceptionClass.isNullOrBlank()) add("exception=$exceptionClass")
+            if (!errorCode.isNullOrBlank()) add("code=$errorCode")
+            if (cleanMsg.isNotEmpty()) add("message=$cleanMsg")
+        }
+        val diag = if (diagParts.isNotEmpty()) " [${diagParts.joinToString(" | ")}]" else ""
         return when (errorCode) {
             "ERROR_INVALID_CREDENTIAL",
             "ERROR_CREDENTIAL_ALREADY_IN_USE" ->
-                "Google credential could not be verified by Firebase Auth. Check SHA-1 fingerprint and OAuth configuration for com.solarwatch.bmspro."
+                "Google credential could not be verified by Firebase Auth. Check SHA-1 fingerprint and OAuth configuration for com.solarwatch.bmspro.$diag"
             "ERROR_NETWORK_REQUEST_FAILED" ->
-                "Network unavailable during Google Sign-In. Check internet connectivity and retry."
+                "Network unavailable during Google Sign-In. Check internet connectivity and retry.$diag"
             "ERROR_USER_DISABLED" ->
-                "This Google account has been disabled in Firebase Authentication."
+                "This Google account has been disabled in Firebase Authentication.$diag"
             "ERROR_OPERATION_NOT_ALLOWED" ->
-                "Google Sign-In provider is disabled in Firebase Console Authentication settings."
+                "Google Sign-In provider is disabled in Firebase Console Authentication settings.$diag"
             else -> if (cleanMsg.isNotEmpty()) {
-                "Google Sign-In failed: $cleanMsg"
+                "Google Sign-In failed: $cleanMsg$diag"
             } else {
-                "Google Sign-In failed. Confirm google-services.json, SHA-1 fingerprint, and internet connectivity."
+                "Google Sign-In failed. Confirm google-services.json, SHA-1 fingerprint, and internet connectivity.$diag"
             }
         }
     }
 
-    fun buildCredentialFailure(typeName: String?, rawMessage: String?): CredentialFailureInfo {
-        val category = classifyCredentialError(typeName, rawMessage)
-        val detail = rawMessage?.trim()?.takeIf { it.isNotEmpty() }?.let { " (Details: $it)" }.orEmpty()
-        val message = when (category) {
-            CredentialErrorCategory.CONFIGURATION ->
-                "Google Sign-In configuration error for com.solarwatch.bmspro. Verify that this APK's signing SHA-1 fingerprint and Web OAuth client ID are registered in Firebase Console.$detail"
-            CredentialErrorCategory.NETWORK ->
-                "Network unavailable during Google Sign-In. Check internet connectivity and try again.$detail"
-            CredentialErrorCategory.THROTTLED ->
-                "Google Sign-In prompts are temporarily blocked or disabled in Google Settings. Check Settings > Google > Google Account sign-in prompts, or retry shortly.$detail"
-            CredentialErrorCategory.PROVIDER_UNAVAILABLE ->
-                "Android Credential Manager / Google Play Services sign-in provider is unavailable or outdated on this device. Update Google Play Services and retry.$detail"
-            CredentialErrorCategory.INTERRUPTED ->
-                "Google Sign-In was interrupted before completing. Please try again.$detail"
-            CredentialErrorCategory.NO_USABLE_CREDENTIAL ->
-                "Android Credential Manager returned no selectable Google credential for com.solarwatch.bmspro. If a Google account is already synced in Android Settings, verify Google Play Services updates, enable Google Account sign-in prompts, and confirm this APK's signing SHA-1 is registered in Firebase Console.$detail"
-            CredentialErrorCategory.OTHER -> if (detail.isNotEmpty()) {
-                "Google Sign-In unavailable (${typeName ?: "CredentialError"})$detail"
-            } else {
-                "Google Sign-In failed to retrieve a credential from Android Credential Manager."
-            }
+    fun formatDiagnosticSummary(info: CredentialFailureInfo): String {
+        val parts = buildList {
+            if (!info.flowName.isNullOrBlank()) add("flow=${info.flowName}")
+            if (!info.typeName.isNullOrBlank()) add("exception=${info.typeName}")
+            if (!info.providerType.isNullOrBlank()) add("providerType=${info.providerType}")
+            if (!info.errorCode.isNullOrBlank()) add("errorCode=${info.errorCode}")
+            val msg = info.rawMessage?.trim().orEmpty()
+            if (msg.isNotEmpty()) add("message=$msg")
         }
-        return CredentialFailureInfo(
+        return if (parts.isNotEmpty()) parts.joinToString(" | ") else "no provider details returned"
+    }
+
+    fun buildCredentialFailure(
+        typeName: String?,
+        rawMessage: String?,
+        providerType: String? = null,
+        flowName: String? = null
+    ): CredentialFailureInfo {
+        val category = classifyCredentialError(typeName, rawMessage, providerType)
+        val errorCode = extractProviderErrorCode(rawMessage)
+        val tempInfo = CredentialFailureInfo(
             category = category,
             typeName = typeName,
+            providerType = providerType,
+            errorCode = errorCode,
             rawMessage = rawMessage,
-            userMessage = message
+            flowName = flowName,
+            userMessage = ""
         )
+        val diag = " [${formatDiagnosticSummary(tempInfo)}]"
+        val message = when (category) {
+            CredentialErrorCategory.CONFIGURATION ->
+                "Google Sign-In configuration error for com.solarwatch.bmspro. Verify that this APK's signing SHA-1/SHA-256 fingerprint and Web OAuth client ID are registered in Firebase Console.$diag"
+            CredentialErrorCategory.NETWORK ->
+                "Network unavailable during Google Sign-In. Check internet connectivity and try again.$diag"
+            CredentialErrorCategory.THROTTLED ->
+                "Google Sign-In prompts are temporarily blocked or disabled in Google Settings. Check Settings > Google > Google Account sign-in prompts, or retry shortly.$diag"
+            CredentialErrorCategory.PROVIDER_UNAVAILABLE ->
+                "Android Credential Manager / Google Play Services sign-in provider is unavailable or outdated on this device. Update Google Play Services and retry.$diag"
+            CredentialErrorCategory.INTERRUPTED ->
+                "Google Sign-In was interrupted before completing. Please try again.$diag"
+            CredentialErrorCategory.NO_USABLE_CREDENTIAL ->
+                "Android Credential Manager returned no selectable Google credential for com.solarwatch.bmspro. Do not assume no Google account exists — check Google Play Services updates, Google Account sign-in prompts, and that this APK's signing SHA-1 is registered in Firebase Console.$diag"
+            CredentialErrorCategory.OTHER ->
+                "Google Sign-In failed in Android Credential Manager.$diag"
+        }
+        return tempInfo.copy(userMessage = message)
     }
 
-    fun mapCredentialError(typeName: String?, rawMessage: String?): String =
-        buildCredentialFailure(typeName, rawMessage).userMessage
+    fun mapCredentialError(
+        typeName: String?,
+        rawMessage: String?,
+        providerType: String? = null
+    ): String = buildCredentialFailure(typeName, rawMessage, providerType).userMessage
 
     private fun categoryPriority(category: CredentialErrorCategory): Int = when (category) {
         CredentialErrorCategory.CONFIGURATION -> 6
@@ -234,11 +286,14 @@ object GoogleSignInErrorMapper {
         primary: CredentialFailureInfo,
         fallback: CredentialFailureInfo
     ): CredentialFailureInfo {
-        return if (categoryPriority(fallback.category) > categoryPriority(primary.category)) {
+        val chosen = if (categoryPriority(fallback.category) > categoryPriority(primary.category)) {
             fallback
         } else {
             primary
         }
+        val other = if (chosen === fallback) primary else fallback
+        val combinedMessage = "${chosen.userMessage}\nSecondary attempt: [${formatDiagnosticSummary(other)}]"
+        return chosen.copy(userMessage = combinedMessage)
     }
 }
 
@@ -268,6 +323,17 @@ object GoogleSignInHelper {
         data class Failed(val info: CredentialFailureInfo) : CredentialFetchResult
     }
 
+    private fun describeCredentialErrorMessage(e: GetCredentialException): String? {
+        val primary = e.errorMessage?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+            ?: e.message?.trim()?.takeIf { it.isNotEmpty() }
+        if (primary != null) return primary
+        return e.cause?.let { cause ->
+            val causeMsg = cause.message?.trim().orEmpty()
+            val causeClass = cause::class.simpleName ?: "Cause"
+            if (causeMsg.isNotEmpty()) "$causeClass: $causeMsg" else causeClass
+        }
+    }
+
     private suspend fun fetchCredential(
         credentialManager: CredentialManager,
         activity: Activity,
@@ -285,43 +351,58 @@ object GoogleSignInHelper {
         } catch (_: GetCredentialCancellationException) {
             CredentialFetchResult.Cancelled
         } catch (e: GetCredentialInterruptedException) {
-            Log.w(TAG, "$flowName interrupted", e)
+            val detail = describeCredentialErrorMessage(e)
+            Log.w(TAG, "$flowName interrupted (type=${e.type}): $detail", e)
             CredentialFetchResult.Failed(
                 GoogleSignInErrorMapper.buildCredentialFailure(
-                    "GetCredentialInterruptedException",
-                    e.message
+                    typeName = e::class.simpleName ?: "GetCredentialInterruptedException",
+                    rawMessage = detail,
+                    providerType = e.type,
+                    flowName = flowName
                 )
             )
         } catch (e: NoCredentialException) {
-            Log.w(TAG, "$flowName returned NoCredentialException: ${e.message}", e)
+            val detail = describeCredentialErrorMessage(e)
+            Log.w(TAG, "$flowName returned NoCredentialException (type=${e.type}): $detail", e)
             CredentialFetchResult.Failed(
                 GoogleSignInErrorMapper.buildCredentialFailure(
-                    "NoCredentialException",
-                    e.message
+                    typeName = e::class.simpleName ?: "NoCredentialException",
+                    rawMessage = detail,
+                    providerType = e.type,
+                    flowName = flowName
                 )
             )
         } catch (e: GetCredentialProviderConfigurationException) {
-            Log.w(TAG, "$flowName provider configuration error: ${e.message}", e)
+            val detail = describeCredentialErrorMessage(e)
+            Log.w(TAG, "$flowName provider configuration error (type=${e.type}): $detail", e)
             CredentialFetchResult.Failed(
                 GoogleSignInErrorMapper.buildCredentialFailure(
-                    "GetCredentialProviderConfigurationException",
-                    e.message
+                    typeName = e::class.simpleName ?: "GetCredentialProviderConfigurationException",
+                    rawMessage = detail,
+                    providerType = e.type,
+                    flowName = flowName
                 )
             )
         } catch (e: GetCredentialUnsupportedException) {
-            Log.w(TAG, "$flowName unsupported on device: ${e.message}", e)
+            val detail = describeCredentialErrorMessage(e)
+            Log.w(TAG, "$flowName unsupported on device (type=${e.type}): $detail", e)
             CredentialFetchResult.Failed(
                 GoogleSignInErrorMapper.buildCredentialFailure(
-                    "GetCredentialUnsupportedException",
-                    e.message
+                    typeName = e::class.simpleName ?: "GetCredentialUnsupportedException",
+                    rawMessage = detail,
+                    providerType = e.type,
+                    flowName = flowName
                 )
             )
         } catch (e: GetCredentialException) {
-            Log.w(TAG, "$flowName failed (${e::class.simpleName}): ${e.message}", e)
+            val detail = describeCredentialErrorMessage(e)
+            Log.w(TAG, "$flowName failed (${e::class.simpleName}, type=${e.type}): $detail", e)
             CredentialFetchResult.Failed(
                 GoogleSignInErrorMapper.buildCredentialFailure(
-                    e::class.simpleName,
-                    e.message
+                    typeName = e::class.simpleName ?: "GetCredentialException",
+                    rawMessage = detail,
+                    providerType = e.type,
+                    flowName = flowName
                 )
             )
         }
@@ -373,7 +454,8 @@ object GoogleSignInHelper {
                     val primaryFailure = primaryResult.info
                     if (!GoogleSignInErrorMapper.shouldAttemptFallback(
                             primaryFailure.typeName,
-                            primaryFailure.rawMessage
+                            primaryFailure.rawMessage,
+                            primaryFailure.providerType
                         )
                     ) {
                         return GoogleSignInResult.Error(primaryFailure.userMessage)
@@ -443,16 +525,26 @@ object GoogleSignInHelper {
             throw ce
         } catch (e: GoogleIdTokenParsingException) {
             Log.w(TAG, "Failed to parse Google ID token", e)
-            GoogleSignInResult.Error("Failed to parse Google ID token: ${e.message ?: "invalid payload"}")
-        } catch (e: FirebaseAuthException) {
-            Log.w(TAG, "FirebaseAuth Google sign-in rejected: ${e.errorCode}", e)
             GoogleSignInResult.Error(
-                GoogleSignInErrorMapper.mapAuthError(e.errorCode, e.message)
+                "Failed to parse Google ID token [exception=${e::class.simpleName ?: "GoogleIdTokenParsingException"} | message=${e.message ?: "invalid payload"}]"
+            )
+        } catch (e: FirebaseAuthException) {
+            Log.w(TAG, "FirebaseAuth Google sign-in rejected (${e::class.simpleName}, code=${e.errorCode}): ${e.message}", e)
+            GoogleSignInResult.Error(
+                GoogleSignInErrorMapper.mapAuthError(
+                    errorCode = e.errorCode,
+                    rawMessage = e.message,
+                    exceptionClass = e::class.simpleName
+                )
             )
         } catch (t: Throwable) {
             Log.e(TAG, "Unexpected Google Sign-In failure", t)
+            val exClass = t::class.simpleName ?: "Throwable"
+            val exMsg = t.message?.trim().takeUnless { it.isNullOrEmpty() }
+                ?: t.cause?.message?.trim().takeUnless { it.isNullOrEmpty() }
+                ?: "unknown error"
             GoogleSignInResult.Error(
-                "Google Sign-In failed: ${t.message ?: t::class.simpleName ?: "unknown error"}"
+                "Google Sign-In failed [exception=$exClass | message=$exMsg]"
             )
         }
     }
