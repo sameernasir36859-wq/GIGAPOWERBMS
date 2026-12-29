@@ -8,11 +8,16 @@ import androidx.credentials.ClearCredentialStateRequest
 import androidx.credentials.CredentialManager
 import androidx.credentials.CustomCredential
 import androidx.credentials.GetCredentialRequest
+import androidx.credentials.GetCredentialResponse
 import androidx.credentials.exceptions.ClearCredentialException
 import androidx.credentials.exceptions.GetCredentialCancellationException
 import androidx.credentials.exceptions.GetCredentialException
+import androidx.credentials.exceptions.GetCredentialInterruptedException
+import androidx.credentials.exceptions.GetCredentialProviderConfigurationException
+import androidx.credentials.exceptions.GetCredentialUnsupportedException
 import androidx.credentials.exceptions.NoCredentialException
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
+import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.google.android.libraries.identity.googleid.GoogleIdTokenParsingException
 import com.google.firebase.auth.FirebaseAuth
@@ -35,8 +40,25 @@ sealed interface GoogleSignInResult {
     data class Error(val message: String) : GoogleSignInResult
 }
 
+enum class CredentialErrorCategory {
+    CONFIGURATION,
+    NETWORK,
+    THROTTLED,
+    PROVIDER_UNAVAILABLE,
+    INTERRUPTED,
+    NO_USABLE_CREDENTIAL,
+    OTHER
+}
+
+data class CredentialFailureInfo(
+    val category: CredentialErrorCategory,
+    val typeName: String?,
+    val rawMessage: String?,
+    val userMessage: String
+)
+
 /**
- * Pure-Kotlin helper for validating OAuth configuration and producing clear operator messages.
+ * Pure-Kotlin helper for validating OAuth configuration and producing accurate operator messages.
  * Contains zero Android/Firebase/Bluetooth dependencies so it can be unit-tested on the JVM.
  */
 object GoogleSignInErrorMapper {
@@ -56,6 +78,95 @@ object GoogleSignInErrorMapper {
         return null
     }
 
+    fun classifyCredentialError(typeName: String?, rawMessage: String?): CredentialErrorCategory {
+        val lower = rawMessage?.lowercase().orEmpty()
+        val type = typeName.orEmpty()
+
+        // Check specific configuration / Play Services codes FIRST, because Play Services
+        // frequently wraps [28444] developer console errors and [10] errors inside NoCredentialException.
+        if (
+            lower.contains("28444") ||
+            lower.contains("developer console") ||
+            lower.contains("developer_error") ||
+            lower.contains("10:") ||
+            lower.contains("not authorized") ||
+            lower.contains("sha-1") ||
+            lower.contains("sha1") ||
+            lower.contains("fingerprint") ||
+            lower.contains("signature") ||
+            lower.contains("unregistered") ||
+            lower.contains("invalid client") ||
+            lower.contains("audience")
+        ) {
+            return CredentialErrorCategory.CONFIGURATION
+        }
+
+        if (
+            lower.contains("network") ||
+            lower.contains("timeout") ||
+            lower.contains("timed out") ||
+            lower.contains("offline") ||
+            lower.contains("unable to resolve") ||
+            lower.contains("no internet") ||
+            lower.contains("unreachable") ||
+            lower.contains("connection") ||
+            Regex("""\b7:\s""").containsMatchIn(lower)
+        ) {
+            return CredentialErrorCategory.NETWORK
+        }
+
+        if (
+            lower.contains("28436") ||
+            lower.contains("temporarily blocked") ||
+            lower.contains("cooldown") ||
+            lower.contains("too many") ||
+            lower.contains("rate limit") ||
+            lower.contains("opted out") ||
+            lower.contains("disabled the feature") ||
+            lower.contains("sign-in prompts") ||
+            lower.contains("reauth failed")
+        ) {
+            return CredentialErrorCategory.THROTTLED
+        }
+
+        if (
+            type == "GetCredentialInterruptedException" ||
+            lower.contains("interrupted")
+        ) {
+            return CredentialErrorCategory.INTERRUPTED
+        }
+
+        if (
+            type == "GetCredentialUnsupportedException" ||
+            type == "GetCredentialProviderConfigurationException" ||
+            lower.contains("credential provider") ||
+            lower.contains("play services") ||
+            lower.contains("google play") ||
+            lower.contains("not supported") ||
+            lower.contains("provider configuration")
+        ) {
+            return CredentialErrorCategory.PROVIDER_UNAVAILABLE
+        }
+
+        if (type == "NoCredentialException" || lower.contains("no credential")) {
+            return CredentialErrorCategory.NO_USABLE_CREDENTIAL
+        }
+
+        return CredentialErrorCategory.OTHER
+    }
+
+    fun shouldAttemptFallback(typeName: String?, rawMessage: String?): Boolean {
+        return when (classifyCredentialError(typeName, rawMessage)) {
+            CredentialErrorCategory.NO_USABLE_CREDENTIAL,
+            CredentialErrorCategory.PROVIDER_UNAVAILABLE,
+            CredentialErrorCategory.OTHER -> true
+            CredentialErrorCategory.CONFIGURATION,
+            CredentialErrorCategory.NETWORK,
+            CredentialErrorCategory.THROTTLED,
+            CredentialErrorCategory.INTERRUPTED -> false
+        }
+    }
+
     fun mapAuthError(errorCode: String?, rawMessage: String?): String {
         val cleanMsg = rawMessage?.trim().orEmpty()
         return when (errorCode) {
@@ -63,7 +174,7 @@ object GoogleSignInErrorMapper {
             "ERROR_CREDENTIAL_ALREADY_IN_USE" ->
                 "Google credential could not be verified by Firebase Auth. Check SHA-1 fingerprint and OAuth configuration for com.solarwatch.bmspro."
             "ERROR_NETWORK_REQUEST_FAILED" ->
-                "Network unavailable during Google Sign-In. BLE stays connected and offline packets remain safely cached."
+                "Network unavailable during Google Sign-In. Check internet connectivity and retry."
             "ERROR_USER_DISABLED" ->
                 "This Google account has been disabled in Firebase Authentication."
             "ERROR_OPERATION_NOT_ALLOWED" ->
@@ -76,28 +187,68 @@ object GoogleSignInErrorMapper {
         }
     }
 
-    fun mapCredentialError(typeName: String?, rawMessage: String?): String {
-        val lower = rawMessage?.lowercase().orEmpty()
-        if (typeName == "NoCredentialException" || lower.contains("no credential")) {
-            return "No Google account available on this device. Add a Google account in Android Settings and ensure SHA-1 is registered in Firebase Console."
+    fun buildCredentialFailure(typeName: String?, rawMessage: String?): CredentialFailureInfo {
+        val category = classifyCredentialError(typeName, rawMessage)
+        val detail = rawMessage?.trim()?.takeIf { it.isNotEmpty() }?.let { " (Details: $it)" }.orEmpty()
+        val message = when (category) {
+            CredentialErrorCategory.CONFIGURATION ->
+                "Google Sign-In configuration error for com.solarwatch.bmspro. Verify that this APK's signing SHA-1 fingerprint and Web OAuth client ID are registered in Firebase Console.$detail"
+            CredentialErrorCategory.NETWORK ->
+                "Network unavailable during Google Sign-In. Check internet connectivity and try again.$detail"
+            CredentialErrorCategory.THROTTLED ->
+                "Google Sign-In prompts are temporarily blocked or disabled in Google Settings. Check Settings > Google > Google Account sign-in prompts, or retry shortly.$detail"
+            CredentialErrorCategory.PROVIDER_UNAVAILABLE ->
+                "Android Credential Manager / Google Play Services sign-in provider is unavailable or outdated on this device. Update Google Play Services and retry.$detail"
+            CredentialErrorCategory.INTERRUPTED ->
+                "Google Sign-In was interrupted before completing. Please try again.$detail"
+            CredentialErrorCategory.NO_USABLE_CREDENTIAL ->
+                "Android Credential Manager returned no selectable Google credential for com.solarwatch.bmspro. If a Google account is already synced in Android Settings, verify Google Play Services updates, enable Google Account sign-in prompts, and confirm this APK's signing SHA-1 is registered in Firebase Console.$detail"
+            CredentialErrorCategory.OTHER -> if (detail.isNotEmpty()) {
+                "Google Sign-In unavailable (${typeName ?: "CredentialError"})$detail"
+            } else {
+                "Google Sign-In failed to retrieve a credential from Android Credential Manager."
+            }
         }
-        if (lower.contains("developer_error") || lower.contains("10:") || lower.contains("sha")) {
-            return "Google Sign-In configuration error (SHA-1 mismatch or missing OAuth client for com.solarwatch.bmspro)."
-        }
-        if (lower.contains("network")) {
-            return "Network unavailable during Google Sign-In. BLE stays connected and offline packets remain cached."
-        }
-        return if (!rawMessage.isNullOrBlank()) {
-            "Google Sign-In unavailable: ${rawMessage.trim()}"
+        return CredentialFailureInfo(
+            category = category,
+            typeName = typeName,
+            rawMessage = rawMessage,
+            userMessage = message
+        )
+    }
+
+    fun mapCredentialError(typeName: String?, rawMessage: String?): String =
+        buildCredentialFailure(typeName, rawMessage).userMessage
+
+    private fun categoryPriority(category: CredentialErrorCategory): Int = when (category) {
+        CredentialErrorCategory.CONFIGURATION -> 6
+        CredentialErrorCategory.NETWORK -> 5
+        CredentialErrorCategory.THROTTLED -> 4
+        CredentialErrorCategory.PROVIDER_UNAVAILABLE -> 3
+        CredentialErrorCategory.INTERRUPTED -> 2
+        CredentialErrorCategory.OTHER -> 1
+        CredentialErrorCategory.NO_USABLE_CREDENTIAL -> 0
+    }
+
+    fun pickMostDiagnosticError(
+        primary: CredentialFailureInfo,
+        fallback: CredentialFailureInfo
+    ): CredentialFailureInfo {
+        return if (categoryPriority(fallback.category) > categoryPriority(primary.category)) {
+            fallback
         } else {
-            "Google Sign-In failed to retrieve a credential from Android Credential Manager."
+            primary
         }
     }
 }
 
 /**
- * Genuine Android Google Sign-In using AndroidX Credential Manager + Google ID + Firebase Auth.
- * Completely independent of Bluetooth / BLE lifecycle. Never clears or modifies Room offline telemetry.
+ * Genuine Android Google Sign-In using AndroidX Credential Manager + Google Identity Services + Firebase Auth.
+ *
+ * Uses `GetSignInWithGoogleOption` as the primary explicit account-picker flow for button taps so
+ * synchronized Google accounts on the device remain selectable even when One Tap is cooled down.
+ * Falls back to `GetGoogleIdOption(filterByAuthorizedAccounts = false)` when appropriate.
+ * Completely independent of Bluetooth / BLE lifecycle.
  */
 object GoogleSignInHelper {
     private const val TAG = "GoogleSignInHelper"
@@ -111,39 +262,154 @@ object GoogleSignInHelper {
         return null
     }
 
+    private sealed interface CredentialFetchResult {
+        data class Retrieved(val response: GetCredentialResponse) : CredentialFetchResult
+        data object Cancelled : CredentialFetchResult
+        data class Failed(val info: CredentialFailureInfo) : CredentialFetchResult
+    }
+
+    private suspend fun fetchCredential(
+        credentialManager: CredentialManager,
+        activity: Activity,
+        request: GetCredentialRequest,
+        flowName: String
+    ): CredentialFetchResult {
+        return try {
+            val response = credentialManager.getCredential(
+                context = activity,
+                request = request
+            )
+            CredentialFetchResult.Retrieved(response)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: GetCredentialCancellationException) {
+            CredentialFetchResult.Cancelled
+        } catch (e: GetCredentialInterruptedException) {
+            Log.w(TAG, "$flowName interrupted", e)
+            CredentialFetchResult.Failed(
+                GoogleSignInErrorMapper.buildCredentialFailure(
+                    "GetCredentialInterruptedException",
+                    e.message
+                )
+            )
+        } catch (e: NoCredentialException) {
+            Log.w(TAG, "$flowName returned NoCredentialException: ${e.message}", e)
+            CredentialFetchResult.Failed(
+                GoogleSignInErrorMapper.buildCredentialFailure(
+                    "NoCredentialException",
+                    e.message
+                )
+            )
+        } catch (e: GetCredentialProviderConfigurationException) {
+            Log.w(TAG, "$flowName provider configuration error: ${e.message}", e)
+            CredentialFetchResult.Failed(
+                GoogleSignInErrorMapper.buildCredentialFailure(
+                    "GetCredentialProviderConfigurationException",
+                    e.message
+                )
+            )
+        } catch (e: GetCredentialUnsupportedException) {
+            Log.w(TAG, "$flowName unsupported on device: ${e.message}", e)
+            CredentialFetchResult.Failed(
+                GoogleSignInErrorMapper.buildCredentialFailure(
+                    "GetCredentialUnsupportedException",
+                    e.message
+                )
+            )
+        } catch (e: GetCredentialException) {
+            Log.w(TAG, "$flowName failed (${e::class.simpleName}): ${e.message}", e)
+            CredentialFetchResult.Failed(
+                GoogleSignInErrorMapper.buildCredentialFailure(
+                    e::class.simpleName,
+                    e.message
+                )
+            )
+        }
+    }
+
     suspend fun signInWithGoogle(context: Context): GoogleSignInResult {
         if (!SolarWatchApplication.firebaseInitialized) {
             return GoogleSignInResult.Error(
                 SolarWatchApplication.firebaseConfigError
-                    ?: "Firebase is not initialized. Place genuine android-app/app/google-services.json before signing in."
+                    ?: "Firebase is not initialized. Genuine google-services.json is required before signing in."
             )
         }
 
         val activity = context.findActivity()
             ?: return GoogleSignInResult.Error("Unable to open Google Sign-In sheet: Activity context unavailable.")
+        if (activity.isFinishing || activity.isDestroyed) {
+            return GoogleSignInResult.Error("Unable to open Google Sign-In sheet: screen is closing. Please retry.")
+        }
 
         val webClientId = runCatching { context.getString(R.string.default_web_client_id) }.getOrNull()
         val clientIdError = GoogleSignInErrorMapper.validateWebClientId(webClientId)
         if (clientIdError != null) {
             return GoogleSignInResult.Error(clientIdError)
         }
+        val trimmedWebClientId = webClientId!!.trim()
 
         return try {
             val credentialManager = CredentialManager.create(activity)
-            val googleIdOption = GetGoogleIdOption.Builder()
-                .setServerClientId(webClientId!!.trim())
-                .setFilterByAuthorizedAccounts(false)
-                .setAutoSelectEnabled(false)
+
+            // Primary flow: explicit "Sign in with Google" account-picker dialog (recommended by Google
+            // for button-triggered sign-in; lists synchronized device accounts and avoids One Tap cooldown).
+            val signInWithGoogleOption = GetSignInWithGoogleOption.Builder(trimmedWebClientId)
+                .build()
+            val primaryRequest = GetCredentialRequest.Builder()
+                .addCredentialOption(signInWithGoogleOption)
                 .build()
 
-            val request = GetCredentialRequest.Builder()
-                .addCredentialOption(googleIdOption)
-                .build()
+            val response = when (
+                val primaryResult = fetchCredential(
+                    credentialManager = credentialManager,
+                    activity = activity,
+                    request = primaryRequest,
+                    flowName = "GetSignInWithGoogleOption"
+                )
+            ) {
+                is CredentialFetchResult.Retrieved -> primaryResult.response
+                is CredentialFetchResult.Cancelled -> return GoogleSignInResult.Cancelled
+                is CredentialFetchResult.Failed -> {
+                    val primaryFailure = primaryResult.info
+                    if (!GoogleSignInErrorMapper.shouldAttemptFallback(
+                            primaryFailure.typeName,
+                            primaryFailure.rawMessage
+                        )
+                    ) {
+                        return GoogleSignInResult.Error(primaryFailure.userMessage)
+                    }
 
-            val response = credentialManager.getCredential(
-                context = activity,
-                request = request
-            )
+                    // Fallback flow: Credential Manager Google ID option showing all device accounts.
+                    Log.i(TAG, "Primary Google account picker failed (${primaryFailure.category}); retrying with GetGoogleIdOption fallback.")
+                    val googleIdOption = GetGoogleIdOption.Builder()
+                        .setServerClientId(trimmedWebClientId)
+                        .setFilterByAuthorizedAccounts(false)
+                        .setAutoSelectEnabled(false)
+                        .build()
+                    val fallbackRequest = GetCredentialRequest.Builder()
+                        .addCredentialOption(googleIdOption)
+                        .build()
+
+                    when (
+                        val fallbackResult = fetchCredential(
+                            credentialManager = credentialManager,
+                            activity = activity,
+                            request = fallbackRequest,
+                            flowName = "GetGoogleIdOption"
+                        )
+                    ) {
+                        is CredentialFetchResult.Retrieved -> fallbackResult.response
+                        is CredentialFetchResult.Cancelled -> return GoogleSignInResult.Cancelled
+                        is CredentialFetchResult.Failed -> {
+                            val bestFailure = GoogleSignInErrorMapper.pickMostDiagnosticError(
+                                primary = primaryFailure,
+                                fallback = fallbackResult.info
+                            )
+                            return GoogleSignInResult.Error(bestFailure.userMessage)
+                        }
+                    }
+                }
+            }
 
             val credential = response.credential
             if (credential !is CustomCredential ||
@@ -175,18 +441,6 @@ object GoogleSignInHelper {
             )
         } catch (ce: CancellationException) {
             throw ce
-        } catch (_: GetCredentialCancellationException) {
-            GoogleSignInResult.Cancelled
-        } catch (e: NoCredentialException) {
-            Log.w(TAG, "No Google credential available", e)
-            GoogleSignInResult.Error(
-                GoogleSignInErrorMapper.mapCredentialError("NoCredentialException", e.message)
-            )
-        } catch (e: GetCredentialException) {
-            Log.w(TAG, "Credential Manager sign-in failed", e)
-            GoogleSignInResult.Error(
-                GoogleSignInErrorMapper.mapCredentialError(e::class.simpleName, e.message)
-            )
         } catch (e: GoogleIdTokenParsingException) {
             Log.w(TAG, "Failed to parse Google ID token", e)
             GoogleSignInResult.Error("Failed to parse Google ID token: ${e.message ?: "invalid payload"}")
@@ -205,7 +459,7 @@ object GoogleSignInHelper {
 
     /**
      * Signs out of Firebase Auth and clears Credential Manager active selection.
-     * Does NOT disconnect BLE and does NOT clear or delete any Room offline telemetry packets.
+     * Next sign-in always presents a fresh account selection prompt.
      */
     suspend fun signOut(context: Context): String? {
         if (SolarWatchApplication.firebaseInitialized) {

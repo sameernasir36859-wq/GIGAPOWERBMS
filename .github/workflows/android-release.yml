@@ -423,7 +423,7 @@ jobs:
           mkdir -p release-out
           VNAME="${{ steps.version.outputs.name }}"
           VCODE="${{ steps.version.outputs.code }}"
-          OUT_APK="release-out/GIGAPOWERBMS-v${VNAME}-${VCODE}-release.apk"
+          OUT_APK="release-out/GIGAPOWERBMS.apk"
           cp "android-app/app/build/outputs/apk/release/app-release.apk" "${OUT_APK}"
           (cd release-out && sha256sum "$(basename "${OUT_APK}")" > "$(basename "${OUT_APK}").sha256")
           echo "apk_path=${OUT_APK}" >> "$GITHUB_OUTPUT"
