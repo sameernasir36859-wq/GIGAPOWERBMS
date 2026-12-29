@@ -1,3 +1,4 @@
+
 package com.solarwatch.bmspro.sync
 
 import com.solarwatch.bmspro.ble.BleConnectionState
@@ -86,7 +87,6 @@ class OfflineReliabilityTest {
     fun offlineBuffer_olderInterruptedFrameNeverRegressesLatest() {
         val buffer = OfflineTelemetryBuffer(maxFrames = 60)
         buffer.buffer("DEV_1", testFrame(seq = 12, alarmMask = 0), null, ownerUid = "uid_a", needsRtdb = true, needsFirestore = false)
-        // Simulate slower Firestore worker returning interrupted seq=10 after seq=12 was already buffered.
         buffer.buffer("DEV_1", testFrame(seq = 10, alarmMask = 1), null, ownerUid = "uid_a", needsRtdb = false, needsFirestore = true)
 
         val snapshot = buffer.snapshotEntries()
@@ -116,7 +116,6 @@ class OfflineReliabilityTest {
     @Test
     fun offlineBuffer_preservesStateChangeAcrossEviction() {
         val buffer = OfflineTelemetryBuffer(maxFrames = 3)
-        // seq=1 has alarm=0, seq=2..4 have alarm=1; seq=1 gets evicted when seq=4 arrives.
         buffer.buffer("DEV_1", testFrame(seq = 1, alarmMask = 0), null, ownerUid = "uid_a")
         buffer.buffer("DEV_1", testFrame(seq = 2, alarmMask = 1), null, ownerUid = "uid_a")
         buffer.buffer("DEV_1", testFrame(seq = 3, alarmMask = 1), null, ownerUid = "uid_a")
@@ -147,7 +146,6 @@ class OfflineReliabilityTest {
         assertEquals(1, dropped)
         assertEquals(listOf(11L), buffer.snapshotEntries().map { it.frame.sequenceNumber })
 
-        // Draining under uid_a must drop uid_b's frame and never leak it.
         val plan = buffer.drainForVerifiedOwner("uid_a") { _, _ -> false }
         assertNotNull(plan)
         assertEquals(1, plan!!.droppedMismatchedOwner)
@@ -176,12 +174,10 @@ class OfflineReliabilityTest {
     @Test
     fun offlineBuffer_accountSwitchCannotLeakTelemetryOrEvictedStateChangeFlag() {
         val buffer = OfflineTelemetryBuffer(maxFrames = 2)
-        // Generate an evicted alarm state change under uid_a.
         buffer.buffer("DEV_1", testFrame(seq = 1, alarmMask = 0), null, ownerUid = "uid_a")
         buffer.buffer("DEV_1", testFrame(seq = 2, alarmMask = 1), null, ownerUid = "uid_a")
         buffer.buffer("DEV_1", testFrame(seq = 3, alarmMask = 1), null, ownerUid = "uid_a")
 
-        // Switch to uid_b without calling clear(): strict owner checks must still block all leakage.
         val planB = buffer.drainForVerifiedOwner("uid_b") { _, _ -> true }
         assertNotNull(planB)
         assertEquals(2, planB!!.droppedMismatchedOwner)
@@ -220,36 +216,38 @@ class OfflineReliabilityTest {
         assertTrue(entry.needsFirestore)
     }
 
+    // FIXED: JUnit 4 requires this test method to return Unit.
     @Test
-    fun worker_pauseAndDrainInterrupted_preservesInFlightAndPendingFrames() = runBlocking {
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-        try {
-            val started = CompletableDeferred<Long>()
-            val gate = CompletableDeferred<Boolean>()
-            val worker = TelemetryChannelWorker(
-                scope = scope,
-                channelName = "rtdb",
-                maxRetries = 1,
-                baseRetryDelayMs = 50L,
-                maxRetryDelayMs = 100L,
-                fastFailureCooldownMs = 10L,
-                nowMs = { 0L },
-                isNetworkAvailable = { false }
-            ) { _, frame, _ ->
-                if (!started.isCompleted) started.complete(frame.sequenceNumber)
-                gate.await()
+    fun worker_pauseAndDrainInterrupted_preservesInFlightAndPendingFrames() {
+        runBlocking {
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                val started = CompletableDeferred<Long>()
+                val gate = CompletableDeferred<Boolean>()
+                val worker = TelemetryChannelWorker(
+                    scope = scope,
+                    channelName = "rtdb",
+                    maxRetries = 1,
+                    baseRetryDelayMs = 50L,
+                    maxRetryDelayMs = 100L,
+                    fastFailureCooldownMs = 10L,
+                    nowMs = { 0L },
+                    isNetworkAvailable = { false }
+                ) { _, frame, _ ->
+                    if (!started.isCompleted) started.complete(frame.sequenceNumber)
+                    gate.await()
+                }
+
+                worker.enqueue(PendingTelemetryPayload("DEV_1", testFrame(seq = 10), null, ownerUid = "uid_a"))
+                assertEquals(10L, started.await())
+                worker.enqueue(PendingTelemetryPayload("DEV_1", testFrame(seq = 11), null, ownerUid = "uid_a"))
+
+                val interrupted = worker.pauseAndDrainInterrupted()
+                assertEquals(listOf(10L, 11L), interrupted.map { it.frame.sequenceNumber })
+                gate.complete(false)
+            } finally {
+                scope.cancel()
             }
-
-            worker.enqueue(PendingTelemetryPayload("DEV_1", testFrame(seq = 10), null, ownerUid = "uid_a"))
-            assertEquals(10L, started.await())
-            // Enqueue newer frame while seq=10 is still in flight.
-            worker.enqueue(PendingTelemetryPayload("DEV_1", testFrame(seq = 11), null, ownerUid = "uid_a"))
-
-            val interrupted = worker.pauseAndDrainInterrupted()
-            assertEquals(listOf(10L, 11L), interrupted.map { it.frame.sequenceNumber })
-            gate.complete(false)
-        } finally {
-            scope.cancel()
         }
     }
 
@@ -294,7 +292,6 @@ class OfflineReliabilityTest {
             delay(50L)
             assertTrue(callbacks.contains("ok:1"))
 
-            // Already-succeeded frame must NOT be accepted on retry or drained on pause.
             worker.enqueue(
                 PendingTelemetryPayload(
                     rawDeviceId = "DEV_1",
@@ -306,7 +303,6 @@ class OfflineReliabilityTest {
             delay(30L)
             assertEquals(1, attemptCount)
 
-            // Pause while seq=2 is in flight, then let the stale push finish: callback must NOT fire.
             worker.enqueue(
                 PendingTelemetryPayload(
                     rawDeviceId = "DEV_1",
@@ -369,10 +365,8 @@ class OfflineReliabilityTest {
             interrupted.forEach {
                 buffer.buffer(it.rawDeviceId, it.frame, it.deviceInfo, ownerUid = it.ownerUid, needsRtdb = true, needsFirestore = false)
             }
-            // Simulate a newer frame arriving while offline.
             buffer.buffer("DEV_1", testFrame(seq = 31), null, ownerUid = "uid_a", needsRtdb = true, needsFirestore = false)
 
-            // Network returns and verified auth is ready.
             online.set(true)
             val plan = buffer.drainForVerifiedOwner("uid_a") { _, _ -> false }
             assertNotNull(plan)
@@ -410,7 +404,6 @@ class OfflineReliabilityTest {
             delay(40L)
             worker.cancel()
 
-            // After account switch, a lower sequence number from the new session must be accepted.
             worker.enqueue(PendingTelemetryPayload("DEV_1", testFrame(seq = 1), null, ownerUid = "uid_b"))
             delay(40L)
             assertEquals(listOf(100L, 1L), uploaded)
