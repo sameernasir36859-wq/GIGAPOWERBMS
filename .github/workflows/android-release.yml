@@ -363,9 +363,17 @@ jobs:
 
           BADGING="$("${AAPT2}" dump badging "${SRC_APK}")"
           PKG_LINE="$(printf '%s\n' "${BADGING}" | grep -m1 '^package: ' || true)"
-          ACTUAL_PKG="$(printf '%s' "${PKG_LINE}" | sed -n "s/.*name='\([^']*\)'.*/\1/p")"
-          ACTUAL_VCODE="$(printf '%s' "${PKG_LINE}" | sed -n "s/.*versionCode='\([^']*\)'.*/\1/p")"
-          ACTUAL_VNAME="$(printf '%s' "${PKG_LINE}" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p")"
+          if [ -z "${PKG_LINE}" ]; then
+            echo "::error::Unable to locate 'package:' metadata line in aapt2 dump badging output."
+            exit 1
+          fi
+          echo "aapt2 package line: ${PKG_LINE}"
+
+          # Match standalone whitespace-delimited attributes only so greedy matching cannot
+          # capture versionName, platformBuildVersionName, or compileSdkVersionCodename.
+          ACTUAL_PKG="$(printf '%s\n' "${PKG_LINE}" | { grep -oE "(^|[[:space:]])name='[^']*'" || true; } | head -n 1 | sed -nE "s/^[[:space:]]*name='([^']*)'$/\1/p")"
+          ACTUAL_VCODE="$(printf '%s\n' "${PKG_LINE}" | { grep -oE "(^|[[:space:]])versionCode='[^']*'" || true; } | head -n 1 | sed -nE "s/^[[:space:]]*versionCode='([^']*)'$/\1/p")"
+          ACTUAL_VNAME="$(printf '%s\n' "${PKG_LINE}" | { grep -oE "(^|[[:space:]])versionName='[^']*'" || true; } | head -n 1 | sed -nE "s/^[[:space:]]*versionName='([^']*)'$/\1/p")"
 
           echo "APK identity: package=${ACTUAL_PKG}, versionName=${ACTUAL_VNAME}, versionCode=${ACTUAL_VCODE}"
 
