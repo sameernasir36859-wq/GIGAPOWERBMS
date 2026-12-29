@@ -289,7 +289,12 @@ jobs:
           echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
           echo "Resolved build version: versionName=${VNAME}, versionCode=${VCODE}, tag=${TARGET_TAG}"
 
-      - name: Run Android unit tests
+        - name: Run Android unit tests
+        working-directory: android-app
+        env:
+          GIGAPOWER_GITHUB_REPO: ${{ github.repository }}
+        run: ./gradlew testDebugUnitTest --stacktrace
+
       - name: Show unit test failure details
         if: always()
         working-directory: android-app
