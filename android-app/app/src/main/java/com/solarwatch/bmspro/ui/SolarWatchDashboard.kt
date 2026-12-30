@@ -112,6 +112,8 @@ import com.solarwatch.bmspro.sync.RemoteDashboardSnapshot
 import com.solarwatch.bmspro.sync.RemoteFirebaseDashboardRepository
 import com.solarwatch.bmspro.sync.RemoteFreshnessEvaluator
 import com.solarwatch.bmspro.sync.RemoteGatewayDevice
+import com.solarwatch.bmspro.ui.components.BatteryHealthCard
+import com.solarwatch.bmspro.ui.components.BatteryHealthEvaluator
 import com.solarwatch.bmspro.ui.components.DigitalClockCard
 import com.solarwatch.bmspro.ui.components.EnergyFlowSchematicCard
 import com.solarwatch.bmspro.ui.components.FirebaseUsagePanel
@@ -1132,6 +1134,26 @@ private fun DashboardTabContent(
             }
         }
     }
+
+    // 6b. Battery Health & Cell Balance Monitor (genuine 8S telemetry & configured BMS thresholds)
+    val healthAssessment = remember(
+        telemetry,
+        snap.activeConfig,
+        gw.isOnline,
+        fresh.state,
+        isCharging,
+        isDischarging
+    ) {
+        BatteryHealthEvaluator.evaluate(
+            telemetry = telemetry,
+            activeConfig = snap.activeConfig,
+            gatewayOnline = gw.isOnline,
+            freshnessState = fresh.state,
+            isCharging = isCharging,
+            isDischarging = isDischarging
+        )
+    }
+    BatteryHealthCard(assessment = healthAssessment)
 
     // 7. Individual Cell Voltages Grid
     val cells = snap.cellCards(serverNowMs)
