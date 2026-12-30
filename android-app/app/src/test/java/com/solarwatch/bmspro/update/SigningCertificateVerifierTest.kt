@@ -70,7 +70,8 @@ class SigningCertificateVerifierTest {
             archiveDigests = setOf(wrong)
         )
         assertNotNull(archiveMismatch)
-        assertTrue(archiveMismatch!!.contains("Incompatible APK signing certificate"))
+        assertTrue(archiveMismatch!!.contains("ARCHIVE_SHA256_AND_SHA1_MISMATCH"))
+        assertTrue(archiveMismatch.contains("Pinned SHA-256:"))
 
         // Installed app signed with a different key (even if archive matches pinned).
         val installedMismatch = SigningCertificateVerifier.verifySignerDigests(
@@ -78,7 +79,8 @@ class SigningCertificateVerifierTest {
             archiveDigests = setOf(official)
         )
         assertNotNull(installedMismatch)
-        assertTrue(installedMismatch!!.contains("does not match the installed app certificate"))
+        assertTrue(installedMismatch!!.contains("INSTALLED_NOT_MATCHING_ARCHIVE"))
+        assertTrue(installedMismatch.contains("debug-signed validation build"))
 
         // Matching SHA-256 but mismatched SHA-1 must still be rejected.
         val sha1Mismatch = SigningCertificateVerifier.verifySignerDigests(
@@ -86,7 +88,7 @@ class SigningCertificateVerifierTest {
             archiveDigests = setOf(CertificateDigest(officialSha256, otherSha1))
         )
         assertNotNull(sha1Mismatch)
-        assertTrue(sha1Mismatch!!.contains("Incompatible APK signing certificate"))
+        assertTrue(sha1Mismatch!!.contains("ARCHIVE_SHA1_MISMATCH"))
     }
 
     @Test
@@ -98,14 +100,72 @@ class SigningCertificateVerifierTest {
             archiveDigests = emptySet()
         )
         assertNotNull(missingArchive)
-        assertTrue(missingArchive!!.contains("no valid signer found in downloaded APK"))
+        assertTrue(missingArchive!!.contains("ARCHIVE_CERT_MISSING"))
 
         val missingInstalled = SigningCertificateVerifier.verifySignerDigests(
             installedDigests = emptySet(),
             archiveDigests = setOf(official)
         )
         assertNotNull(missingInstalled)
-        assertTrue(missingInstalled!!.contains("unable to read installed app signing certificate"))
+        assertTrue(missingInstalled!!.contains("INSTALLED_CERT_MISSING"))
+    }
+
+    @Test
+    fun verifySignerDigestsDetailed_reportsExtractionSourceAndFallbackResult() {
+        val official = CertificateDigest(officialSha256, officialSha1)
+        val report = SigningCertificateVerifier.verifySignerDigestsDetailed(
+            installedTrace = CertExtractionTrace(
+                label = "Installed",
+                digests = setOf(official),
+                pmQuerySucceeded = true,
+                sourceMethod = "GET_SIGNING_CERTIFICATES:signingCertificateHistory",
+                hasMultipleSigners = false
+            ),
+            archiveTrace = CertExtractionTrace(
+                label = "Archive",
+                digests = emptySet(),
+                pmQuerySucceeded = false,
+                sourceMethod = "none",
+                hasMultipleSigners = null,
+                v2v3FallbackAttempted = true,
+                v2v3FallbackResult = "no_apk_sig_block_magic"
+            )
+        )
+        assertEquals("ARCHIVE_CERT_MISSING", report.failureStage)
+        assertTrue(report.userMessage!!.contains("GET_SIGNING_CERTIFICATES:signingCertificateHistory"))
+        assertTrue(report.userMessage!!.contains("v2v3Tried=true"))
+        assertTrue(report.userMessage!!.contains("no_apk_sig_block_magic"))
+    }
+
+    @Test
+    fun formatDiagnosticReport_rendersFullSafeTraceForPassAndFail() {
+        val official = CertificateDigest(officialSha256, officialSha1)
+        val passReport = SigningCertificateVerifier.verifySignerDigestsDetailed(
+            installedTrace = CertExtractionTrace(
+                label = "Installed",
+                digests = setOf(official),
+                pmQuerySucceeded = true,
+                sourceMethod = "GET_SIGNING_CERTIFICATES:apkContentsSigners",
+                hasMultipleSigners = false
+            ),
+            archiveTrace = CertExtractionTrace(
+                label = "Archive",
+                digests = setOf(official),
+                pmQuerySucceeded = true,
+                sourceMethod = "v2v3Fallback:v2",
+                hasMultipleSigners = null,
+                v2v3FallbackAttempted = true,
+                v2v3FallbackResult = "verified(v2,certs=1)"
+            )
+        )
+        assertTrue(passReport.isValid)
+        val formatted = SigningCertificateVerifier.formatDiagnosticReport(passReport)
+        assertTrue(formatted.contains("Cert Check: PASS"))
+        assertTrue(formatted.contains("Pinned SHA-256: A9:04:C8:"))
+        assertTrue(formatted.contains("Pinned SHA-1: 31:25:7D:"))
+        assertTrue(formatted.contains("GET_SIGNING_CERTIFICATES:apkContentsSigners"))
+        assertTrue(formatted.contains("v2v3Fallback:v2"))
+        assertTrue(formatted.contains("verified(v2,certs=1)"))
     }
 
     @Test
@@ -113,7 +173,9 @@ class SigningCertificateVerifierTest {
         val temp = File.createTempFile("unsigned-test", ".apk")
         try {
             temp.writeBytes("not a valid apk archive".toByteArray(Charsets.UTF_8))
-            assertTrue(SigningCertificateVerifier.extractVerifiedSignerCertsFromApk(temp).isEmpty())
+            val detailed = SigningCertificateVerifier.extractVerifiedSignerCertsFromApkDetailed(temp)
+            assertTrue(detailed.certs.isEmpty())
+            assertEquals("no_zip_eocd", detailed.detail)
         } finally {
             temp.delete()
         }

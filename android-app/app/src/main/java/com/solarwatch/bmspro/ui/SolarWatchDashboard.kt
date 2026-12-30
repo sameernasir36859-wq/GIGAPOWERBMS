@@ -503,7 +503,9 @@ fun SolarWatchDashboardRoot(
                                         onRetryInstall = { resolvedUpdater.retryInstallIfReady(onRequestInstallPermission) },
                                         onCancelDownload = { resolvedUpdater.cancelDownload() },
                                         onGrantInstallPermission = onRequestInstallPermission,
-                                        onToggleAutoCheck = { enabled -> resolvedUpdater.setAutoCheckEnabled(enabled) }
+                                        onToggleAutoCheck = { enabled -> resolvedUpdater.setAutoCheckEnabled(enabled) },
+                                        onRunBuild4Diagnostic = { resolvedUpdater.runBuild4Diagnostic() },
+                                        onClearDiagnostic = { resolvedUpdater.clearDiagnosticReport() }
                                     )
                                     RemoteConfigControlTab(
                                         snap = snap,

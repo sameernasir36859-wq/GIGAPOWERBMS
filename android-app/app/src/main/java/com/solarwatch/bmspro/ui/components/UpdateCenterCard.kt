@@ -211,7 +211,9 @@ fun UpdateCenterCard(
     onRetryInstall: () -> Unit,
     onCancelDownload: () -> Unit,
     onGrantInstallPermission: () -> Unit,
-    onToggleAutoCheck: (Boolean) -> Unit
+    onToggleAutoCheck: (Boolean) -> Unit,
+    onRunBuild4Diagnostic: () -> Unit = {},
+    onClearDiagnostic: () -> Unit = {}
 ) {
     val p = LocalGigaPowerPalette.current
     val release = state.availableRelease
@@ -462,8 +464,9 @@ fun UpdateCenterCard(
                     Text(
                         text = state.errorMessage,
                         color = p.danger,
-                        fontSize = 11.sp,
-                        lineHeight = 15.sp
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 10.sp,
+                        lineHeight = 14.sp
                     )
                 }
             } else if (state.checkStatus == UpdateCheckStatus.UP_TO_DATE) {
@@ -618,6 +621,85 @@ fun UpdateCenterCard(
                     checked = state.autoCheckEnabled,
                     onCheckedChange = onToggleAutoCheck
                 )
+            }
+
+            HorizontalDivider(color = p.border)
+
+            // Read-only Build 4 signing-certificate diagnostic (never installs or bypasses OTA rules)
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = "SIGNING CERTIFICATE DIAGNOSTIC (READ-ONLY)",
+                    color = p.textMuted,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 10.sp
+                )
+                Text(
+                    text = "Downloads public release v1.1.0+4 into temporary cache, checks SHA-256 checksum, package identity, version metadata, and signing certificate, then deletes the file without installing.",
+                    color = p.textMuted,
+                    fontSize = 10.sp,
+                    lineHeight = 14.sp
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedButton(
+                        onClick = onRunBuild4Diagnostic,
+                        enabled = !state.diagnosticRunning &&
+                            state.downloadPhase != UpdateDownloadPhase.DOWNLOADING &&
+                            state.downloadPhase != UpdateDownloadPhase.VERIFYING,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        if (state.diagnosticRunning) {
+                            CircularProgressIndicator(modifier = Modifier.size(13.dp), strokeWidth = 2.dp)
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Verifying Build 4…", fontSize = 11.sp)
+                        } else {
+                            Icon(Icons.Rounded.Security, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Verify Build 4 (No Install)", fontSize = 11.sp)
+                        }
+                    }
+                    if (!state.diagnosticReportText.isNullOrBlank() && !state.diagnosticRunning) {
+                        TextButton(onClick = onClearDiagnostic) {
+                            Text("Clear", color = p.textMuted, fontSize = 11.sp)
+                        }
+                    }
+                }
+                if (!state.diagnosticStatus.isNullOrBlank()) {
+                    val diagColor = when (state.diagnosticPassed) {
+                        true -> p.positive
+                        false -> p.danger
+                        null -> p.textMuted
+                    }
+                    Text(
+                        text = state.diagnosticStatus,
+                        color = diagColor,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 10.sp
+                    )
+                }
+                if (!state.diagnosticReportText.isNullOrBlank()) {
+                    val borderColor = if (state.diagnosticPassed == true) p.positive else p.danger
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(borderColor.copy(alpha = 0.08f))
+                            .padding(10.dp)
+                    ) {
+                        Text(
+                            text = state.diagnosticReportText,
+                            color = if (state.diagnosticPassed == true) p.positive else p.danger,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 9.sp,
+                            lineHeight = 13.sp
+                        )
+                    }
+                }
             }
 
             Text(

@@ -63,7 +63,11 @@ data class AppUpdateUiState(
     val autoCheckEnabled: Boolean = true,
     val bannerDismissedForVersionCode: Int = 0,
     val verifiedApkPath: String? = null,
-    val verifiedSha256Hex: String? = null
+    val verifiedSha256Hex: String? = null,
+    val diagnosticRunning: Boolean = false,
+    val diagnosticPassed: Boolean? = null,
+    val diagnosticStatus: String? = null,
+    val diagnosticReportText: String? = null
 ) {
     val shouldShowBanner: Boolean
         get() {
@@ -96,6 +100,7 @@ class AppUpdateCoordinator private constructor(context: Context) {
 
     private var activeCheckJob: Job? = null
     private var activeDownloadJob: Job? = null
+    private var activeDiagnosticJob: Job? = null
 
     private val _state = MutableStateFlow(buildInitialState())
     val state: StateFlow<AppUpdateUiState> = _state.asStateFlow()
@@ -374,6 +379,64 @@ class AppUpdateCoordinator private constructor(context: Context) {
     fun cancelDownload() {
         activeDownloadJob?.cancel()
         activeDownloadJob = null
+    }
+
+    /**
+     * Runs the read-only Build 4 diagnostic verification (downloads v1.1.0+4 into a temporary cache
+     * file, validates checksum, package identity, version metadata, and signing certificate, and
+     * deletes the temp file without ever installing).
+     */
+    fun runBuild4Diagnostic() {
+        if (activeDiagnosticJob?.isActive == true || activeDownloadJob?.isActive == true) return
+        activeDiagnosticJob = scope.launch {
+            _state.update {
+                it.copy(
+                    diagnosticRunning = true,
+                    diagnosticPassed = null,
+                    diagnosticStatus = "Starting Build 4 read-only diagnostic…",
+                    diagnosticReportText = null
+                )
+            }
+            try {
+                val res = manager.runReadOnlyReleaseDiagnostic(
+                    tagName = "v1.1.0+4",
+                    onStatus = { status ->
+                        _state.update { it.copy(diagnosticStatus = status) }
+                    }
+                )
+                _state.update {
+                    it.copy(
+                        diagnosticRunning = false,
+                        diagnosticPassed = res.allPassed,
+                        diagnosticStatus = if (res.allPassed) {
+                            "Build 4 diagnostic passed (no install attempted)"
+                        } else {
+                            "Build 4 diagnostic reported failure (no install attempted)"
+                        },
+                        diagnosticReportText = res.summaryText
+                    )
+                }
+            } catch (_: CancellationException) {
+                _state.update {
+                    it.copy(
+                        diagnosticRunning = false,
+                        diagnosticPassed = null,
+                        diagnosticStatus = "Diagnostic cancelled."
+                    )
+                }
+            }
+        }
+    }
+
+    fun clearDiagnosticReport() {
+        if (activeDiagnosticJob?.isActive == true) return
+        _state.update {
+            it.copy(
+                diagnosticPassed = null,
+                diagnosticStatus = null,
+                diagnosticReportText = null
+            )
+        }
     }
 
     fun retryInstallIfReady(onRequestPermission: () -> Unit) {

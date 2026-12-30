@@ -9,6 +9,7 @@ import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import android.util.Log
 import androidx.core.content.FileProvider
 import com.solarwatch.bmspro.BuildConfig
 import kotlinx.coroutines.CancellationException
@@ -73,6 +74,16 @@ sealed class UpdateDownloadResult {
     ) : UpdateDownloadResult()
     data class Failed(val reason: String) : UpdateDownloadResult()
 }
+
+data class ReleaseDiagnosticResult(
+    val allPassed: Boolean,
+    val tagName: String,
+    val checksumOk: Boolean,
+    val packageOk: Boolean,
+    val versionOk: Boolean,
+    val certReport: CertVerificationReport?,
+    val summaryText: String
+)
 
 /**
  * Pure-Kotlin helper containing release metadata parsing, security validation, and formatting.
@@ -236,6 +247,7 @@ object ReleaseMetadataParser {
 class GitHubApkUpdateManager(private val context: Context) {
 
     companion object {
+        private const val TAG = "GitHubApkUpdate"
         private const val CONNECT_TIMEOUT_MS = 10_000
         private const val READ_TIMEOUT_MS = 25_000
         const val UPDATES_SUBDIR = "apk_updates"
@@ -613,6 +625,311 @@ class GitHubApkUpdateManager(private val context: Context) {
         }
     }
 
+    /**
+     * Read-only diagnostic helper: downloads an official GitHub release APK (e.g. `v1.1.0+4`) into
+     * an isolated temp file inside `cacheDir/apk_updates/`, runs full SHA-256 checksum, package
+     * identity, version metadata, and signing-certificate verification, returns the full safe
+     * [CertVerificationReport], and ALWAYS deletes the temporary APK.
+     *
+     * Never attempts installation and never alters or bypasses production OTA checks.
+     */
+    suspend fun runReadOnlyReleaseDiagnostic(
+        tagName: String = "v1.1.0+4",
+        onStatus: ((String) -> Unit)? = null
+    ): ReleaseDiagnosticResult = withContext(Dispatchers.IO) {
+        val cleanTag = tagName.trim()
+        if (!cleanTag.matches(Regex("^[A-Za-z0-9._+-]+$"))) {
+            return@withContext ReleaseDiagnosticResult(
+                allPassed = false,
+                tagName = cleanTag,
+                checksumOk = false,
+                packageOk = false,
+                versionOk = false,
+                certReport = null,
+                summaryText = "Diagnostic aborted: invalid release tag '$cleanTag'."
+            )
+        }
+        if (!hasActiveNetwork()) {
+            return@withContext ReleaseDiagnosticResult(
+                allPassed = false,
+                tagName = cleanTag,
+                checksumOk = false,
+                packageOk = false,
+                versionOk = false,
+                certReport = null,
+                summaryText = "Diagnostic aborted: no internet connection."
+            )
+        }
+
+        val updatesDir = File(context.cacheDir, UPDATES_SUBDIR).apply { mkdirs() }
+        val canonicalBase = updatesDir.canonicalPath + File.separator
+        val diagFile = File(updatesDir, "diag-${System.currentTimeMillis()}.verify.apk")
+        if (!diagFile.canonicalPath.startsWith(canonicalBase)) {
+            return@withContext ReleaseDiagnosticResult(
+                allPassed = false,
+                tagName = cleanTag,
+                checksumOk = false,
+                packageOk = false,
+                versionOk = false,
+                certReport = null,
+                summaryText = "Diagnostic aborted: invalid cache destination."
+            )
+        }
+
+        val encodedTag = cleanTag.replace("+", "%2B")
+        val apiUrl = "https://api.github.com/repos/${ReleaseMetadataParser.OFFICIAL_REPO_SLUG}/releases/tags/$encodedTag"
+        var metaConn: HttpURLConnection? = null
+        var apkConn: HttpURLConnection? = null
+        try {
+            onStatus?.invoke("Fetching $cleanTag release metadata…")
+            metaConn = followGitHubRedirects(apiUrl, accept = "application/vnd.github+json")
+            val metaStatus = metaConn.responseCode
+            if (metaStatus !in 200..299) {
+                return@withContext ReleaseDiagnosticResult(
+                    allPassed = false,
+                    tagName = cleanTag,
+                    checksumOk = false,
+                    packageOk = false,
+                    versionOk = false,
+                    certReport = null,
+                    summaryText = "Diagnostic failed: ${ReleaseMetadataParser.mapHttpStatusError(metaStatus)}"
+                )
+            }
+
+            val json = JSONObject(metaConn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() })
+            if (!ReleaseMetadataParser.isProductionRelease(json.optBoolean("draft", false), json.optBoolean("prerelease", false))) {
+                return@withContext ReleaseDiagnosticResult(
+                    allPassed = false,
+                    tagName = cleanTag,
+                    checksumOk = false,
+                    packageOk = false,
+                    versionOk = false,
+                    certReport = null,
+                    summaryText = "Diagnostic aborted: $cleanTag is a draft or prerelease."
+                )
+            }
+
+            val releaseNotes = json.optString("body", "").trim()
+            val expectedCode = ReleaseMetadataParser.extractVersionCode(cleanTag, releaseNotes)
+            val assets = json.optJSONArray("assets")
+            var apkUrl: String? = null
+            var apkSize = -1L
+            var checksumsTxtUrl: String? = null
+            var sidecarShaUrl: String? = null
+
+            if (assets != null) {
+                for (i in 0 until assets.length()) {
+                    val asset = assets.optJSONObject(i) ?: continue
+                    val name = asset.optString("name", "").trim()
+                    val url = asset.optString("browser_download_url", "").trim()
+                    if (!ReleaseMetadataParser.isAllowedHttpsUrl(url, requireOfficialRepoPathOnGitHub = true)) continue
+                    when {
+                        name.equals(ReleaseMetadataParser.OFFICIAL_APK_FILENAME, ignoreCase = true) -> {
+                            apkUrl = url
+                            apkSize = asset.optLong("size", -1L)
+                        }
+                        name.equals(ReleaseMetadataParser.CHECKSUMS_FILENAME, ignoreCase = true) -> checksumsTxtUrl = url
+                        name.equals(ReleaseMetadataParser.SIDECAR_SHA256_FILENAME, ignoreCase = true) -> sidecarShaUrl = url
+                    }
+                }
+            }
+
+            if (apkUrl == null) {
+                return@withContext ReleaseDiagnosticResult(
+                    allPassed = false,
+                    tagName = cleanTag,
+                    checksumOk = false,
+                    packageOk = false,
+                    versionOk = false,
+                    certReport = null,
+                    summaryText = "Diagnostic failed: $cleanTag does not contain ${ReleaseMetadataParser.OFFICIAL_APK_FILENAME}."
+                )
+            }
+
+            onStatus?.invoke("Fetching $cleanTag SHA-256 checksum…")
+            val expectedSha = checksumsTxtUrl?.let { fetchExpectedSha256(it) }
+                ?: sidecarShaUrl?.let { fetchExpectedSha256(it) }
+                ?: ReleaseMetadataParser.extractSha256FromReleaseBody(releaseNotes)
+
+            if (expectedSha.isNullOrBlank() || !expectedSha.matches(Regex("^[a-f0-9]{64}$"))) {
+                return@withContext ReleaseDiagnosticResult(
+                    allPassed = false,
+                    tagName = cleanTag,
+                    checksumOk = false,
+                    packageOk = false,
+                    versionOk = false,
+                    certReport = null,
+                    summaryText = "Diagnostic failed: missing or invalid published SHA-256 checksum for $cleanTag."
+                )
+            }
+
+            val estSize = if (apkSize > 0L) apkSize else 16L * 1024L * 1024L
+            if (updatesDir.usableSpace < estSize + ReleaseMetadataParser.STORAGE_BUFFER_BYTES) {
+                return@withContext ReleaseDiagnosticResult(
+                    allPassed = false,
+                    tagName = cleanTag,
+                    checksumOk = false,
+                    packageOk = false,
+                    versionOk = false,
+                    certReport = null,
+                    summaryText = "Diagnostic aborted: insufficient storage space."
+                )
+            }
+
+            onStatus?.invoke("Downloading $cleanTag APK for read-only verification…")
+            apkConn = followGitHubRedirects(apkUrl, accept = "application/octet-stream")
+            val apkStatus = apkConn.responseCode
+            if (apkStatus !in 200..299) {
+                return@withContext ReleaseDiagnosticResult(
+                    allPassed = false,
+                    tagName = cleanTag,
+                    checksumOk = false,
+                    packageOk = false,
+                    versionOk = false,
+                    certReport = null,
+                    summaryText = "Diagnostic download failed: ${ReleaseMetadataParser.mapHttpStatusError(apkStatus)}"
+                )
+            }
+
+            val totalBytes = apkConn.contentLengthLong.takeIf { it > 0L } ?: apkSize
+            if (totalBytes > ReleaseMetadataParser.MAX_APK_BYTES) {
+                return@withContext ReleaseDiagnosticResult(
+                    allPassed = false,
+                    tagName = cleanTag,
+                    checksumOk = false,
+                    packageOk = false,
+                    versionOk = false,
+                    certReport = null,
+                    summaryText = "Diagnostic aborted: APK exceeds safety size limit."
+                )
+            }
+
+            val digest = MessageDigest.getInstance("SHA-256")
+            var downloaded = 0L
+            var lastPct = -1
+            apkConn.inputStream.use { input ->
+                FileOutputStream(diagFile).use { output ->
+                    val buffer = ByteArray(16 * 1024)
+                    while (true) {
+                        coroutineContext.ensureActive()
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        downloaded += read
+                        if (downloaded > ReleaseMetadataParser.MAX_APK_BYTES) {
+                            throw IllegalStateException("Diagnostic APK exceeded safety size limit.")
+                        }
+                        digest.update(buffer, 0, read)
+                        output.write(buffer, 0, read)
+                        val pct = if (totalBytes > 0L) ((downloaded * 100L) / totalBytes).toInt().coerceIn(0, 100) else 0
+                        if (pct != lastPct && (pct % 10 == 0 || downloaded == totalBytes)) {
+                            lastPct = pct
+                            onStatus?.invoke("Downloading $cleanTag… $pct%")
+                        }
+                    }
+                    output.flush()
+                }
+            }
+
+            onStatus?.invoke("Running checksum, identity, version & cert verification…")
+            val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
+            val sizeOk = downloaded > 0L && (totalBytes <= 0L || downloaded == totalBytes)
+            val checksumOk = sizeOk && actualSha.equals(expectedSha, ignoreCase = true)
+
+            val pm = context.packageManager
+            val archiveInfo = queryArchivePackageInfo(pm, diagFile.absolutePath, PackageManager.GET_SIGNING_CERTIFICATES)
+                ?: queryArchivePackageInfo(pm, diagFile.absolutePath, 0)
+            val installedInfo = queryInstalledPackageInfo(pm, context.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
+
+            val actualPkg = archiveInfo?.packageName
+            val packageOk = actualPkg == context.packageName
+
+            val archiveCode = archiveInfo?.longVersionCode
+            val installedCode = installedInfo?.longVersionCode
+            val versionOk = archiveCode != null && (expectedCode == null || archiveCode == expectedCode.toLong())
+
+            val certReport = if (archiveInfo != null && installedInfo != null) {
+                val installedTrace = resolveInstalledCertTrace(pm, installedInfo)
+                val archiveTrace = resolveArchiveCertTrace(pm, archiveInfo, diagFile)
+                SigningCertificateVerifier.verifySignerDigestsDetailed(
+                    installedTrace = installedTrace,
+                    archiveTrace = archiveTrace
+                )
+            } else {
+                null
+            }
+
+            val allPassed = checksumOk && packageOk && versionOk && (certReport?.isValid == true)
+            val versionNote = when {
+                archiveCode == null || installedCode == null -> "Unavailable"
+                archiveCode == installedCode -> "same-version (install blocked by production OTA)"
+                archiveCode < installedCode -> "older than installed (downgrade blocked)"
+                else -> "newer than installed"
+            }
+
+            val reportText = buildString {
+                append("BUILD 4 READ-ONLY DIAGNOSTIC — ").append(if (allPassed) "PASS" else "FAIL")
+                append("\nInstall attempted: NO (temp APK deleted)")
+                append("\nRelease Tag: ").append(cleanTag)
+                append("\nBytes: ").append(downloaded).append(" / expected ").append(if (totalBytes > 0L) totalBytes else "unknown")
+                append("\nSHA-256 Checksum: ").append(if (checksumOk) "PASS" else "FAIL")
+                append("\n  Expected: ").append(expectedSha.lowercase(Locale.US))
+                append("\n  Actual:   ").append(actualSha.lowercase(Locale.US))
+                append("\nPackage Identity: ").append(if (packageOk) "PASS" else "FAIL")
+                    .append(" (expected ").append(context.packageName)
+                    .append(", got ").append(actualPkg ?: "null").append(")")
+                append("\nVersion Metadata: ").append(if (versionOk) "PASS" else "FAIL")
+                    .append(" (expectedCode=").append(expectedCode ?: "null")
+                    .append(", archiveCode=").append(archiveCode ?: "null")
+                    .append(", installedCode=").append(installedCode ?: "null")
+                    .append(", ").append(versionNote).append(")")
+                if (certReport != null) {
+                    append("\n").append(SigningCertificateVerifier.formatDiagnosticReport(certReport))
+                    val noteLine = certReport.userMessage?.lineSequence()
+                        ?.firstOrNull { it.startsWith("Note:") }
+                    if (!noteLine.isNullOrBlank()) {
+                        append("\n").append(noteLine)
+                    }
+                } else {
+                    append("\nCert Check: FAIL (unable to load PackageInfo for archive or installed app)")
+                }
+            }
+
+            if (allPassed) {
+                Log.i(TAG, reportText)
+            } else {
+                Log.w(TAG, reportText)
+            }
+
+            ReleaseDiagnosticResult(
+                allPassed = allPassed,
+                tagName = cleanTag,
+                checksumOk = checksumOk,
+                packageOk = packageOk,
+                versionOk = versionOk,
+                certReport = certReport,
+                summaryText = reportText
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            val msg = "Diagnostic error: ${ReleaseMetadataParser.mapNetworkError(t, "running Build 4 diagnostic")}"
+            Log.w(TAG, msg)
+            ReleaseDiagnosticResult(
+                allPassed = false,
+                tagName = cleanTag,
+                checksumOk = false,
+                packageOk = false,
+                versionOk = false,
+                certReport = null,
+                summaryText = msg
+            )
+        } finally {
+            metaConn?.disconnect()
+            apkConn?.disconnect()
+            runCatching { if (diagFile.exists()) diagFile.delete() }
+        }
+    }
+
     private fun verifyApkIdentityVersionAndSignature(
         apkFile: File,
         expectedVersionCode: Int
@@ -641,84 +958,188 @@ class GitHubApkUpdateManager(private val context: Context) {
             return "APK versionCode mismatch: release metadata specified $expectedVersionCode, APK contains $archiveVersionCode."
         }
 
-        val installedCertDigests = resolveInstalledCertDigests(pm, installedInfo)
-        val archiveCertDigests = resolveArchiveCertDigests(pm, archiveInfo, apkFile)
+        val installedTrace = resolveInstalledCertTrace(pm, installedInfo)
+        val archiveTrace = resolveArchiveCertTrace(pm, archiveInfo, apkFile)
 
-        return SigningCertificateVerifier.verifySignerDigests(
-            installedDigests = installedCertDigests,
-            archiveDigests = archiveCertDigests
+        val report = SigningCertificateVerifier.verifySignerDigestsDetailed(
+            installedTrace = installedTrace,
+            archiveTrace = archiveTrace
         )
+
+        if (report.isValid) {
+            Log.i(
+                TAG,
+                "APK signing verification PASSED. pinnedSha256=${report.pinnedSha256} " +
+                    "pinnedSha1=${report.pinnedSha1} " +
+                    "installedSource=${installedTrace.sourceMethod} " +
+                    "archiveSource=${archiveTrace.sourceMethod} " +
+                    "v2v3Tried=${archiveTrace.v2v3FallbackAttempted}"
+            )
+            return null
+        }
+
+        Log.w(
+            TAG,
+            "APK signing verification FAILED [stage=${report.failureStage}]:\n${report.userMessage}"
+        )
+        return report.userMessage
     }
 
-    private fun resolveInstalledCertDigests(
+    private data class PackageInfoExtraction(
+        val digests: Set<CertificateDigest>,
+        val sourceMethod: String,
+        val hasMultipleSigners: Boolean?
+    )
+
+    private fun resolveInstalledCertTrace(
         pm: PackageManager,
         primaryInfo: PackageInfo
-    ): Set<CertificateDigest> {
-        val fromPrimary = extractCertDigestsFromPackageInfo(primaryInfo)
-        if (fromPrimary.isNotEmpty()) return fromPrimary
+    ): CertExtractionTrace {
+        val fromPrimary = extractCertDigestsFromPackageInfo(primaryInfo, "GET_SIGNING_CERTIFICATES")
+        if (fromPrimary.digests.isNotEmpty()) {
+            return CertExtractionTrace(
+                label = "Installed",
+                digests = fromPrimary.digests,
+                pmQuerySucceeded = true,
+                sourceMethod = fromPrimary.sourceMethod,
+                hasMultipleSigners = fromPrimary.hasMultipleSigners
+            )
+        }
 
         // Separate legacy GET_SIGNATURES query (avoids OEM flag-combination bugs).
         @Suppress("DEPRECATION")
         val legacyInfo = queryInstalledPackageInfo(pm, context.packageName, PackageManager.GET_SIGNATURES)
-        val fromLegacy = legacyInfo?.let { extractCertDigestsFromPackageInfo(it) }.orEmpty()
-        if (fromLegacy.isNotEmpty()) return fromLegacy
+        if (legacyInfo != null) {
+            val fromLegacy = extractCertDigestsFromPackageInfo(legacyInfo, "GET_SIGNATURES")
+            if (fromLegacy.digests.isNotEmpty()) {
+                return CertExtractionTrace(
+                    label = "Installed",
+                    digests = fromLegacy.digests,
+                    pmQuerySucceeded = true,
+                    sourceMethod = fromLegacy.sourceMethod,
+                    hasMultipleSigners = fromPrimary.hasMultipleSigners
+                )
+            }
+        }
 
         // Final cryptographic fallback against the installed base APK itself.
         val sourceApk = context.applicationInfo?.sourceDir?.takeIf { it.isNotBlank() }?.let { File(it) }
-        return sourceApk?.let {
-            SigningCertificateVerifier.extractVerifiedSignerCertsFromApk(it, Build.VERSION.SDK_INT)
-                .map { der -> SigningCertificateVerifier.digestCertificateDer(der) }
-                .toSet()
-        }.orEmpty()
+        val fallback = sourceApk?.let {
+            SigningCertificateVerifier.extractVerifiedSignerCertsFromApkDetailed(it, Build.VERSION.SDK_INT)
+        } ?: ApkBlockVerificationResult(emptyList(), "none", "source_apk_unavailable")
+        val fallbackDigests = fallback.certs
+            .map { der -> SigningCertificateVerifier.digestCertificateDer(der) }
+            .toSet()
+
+        return CertExtractionTrace(
+            label = "Installed",
+            digests = fallbackDigests,
+            pmQuerySucceeded = legacyInfo != null,
+            sourceMethod = if (fallbackDigests.isNotEmpty()) "v2v3Fallback:${fallback.schemeUsed}" else "none",
+            hasMultipleSigners = fromPrimary.hasMultipleSigners,
+            v2v3FallbackAttempted = true,
+            v2v3FallbackResult = fallback.detail
+        )
     }
 
-    private fun resolveArchiveCertDigests(
+    private fun resolveArchiveCertTrace(
         pm: PackageManager,
         primaryInfo: PackageInfo,
         apkFile: File
-    ): Set<CertificateDigest> {
-        val fromPrimary = extractCertDigestsFromPackageInfo(primaryInfo)
-        if (fromPrimary.isNotEmpty()) return fromPrimary
+    ): CertExtractionTrace {
+        val fromPrimary = extractCertDigestsFromPackageInfo(primaryInfo, "GET_SIGNING_CERTIFICATES")
+        if (fromPrimary.digests.isNotEmpty()) {
+            return CertExtractionTrace(
+                label = "Archive",
+                digests = fromPrimary.digests,
+                pmQuerySucceeded = true,
+                sourceMethod = fromPrimary.sourceMethod,
+                hasMultipleSigners = fromPrimary.hasMultipleSigners
+            )
+        }
 
         // Separate legacy GET_SIGNATURES query for Android 10-15 ROMs where getPackageArchiveInfo
         // leaves signingInfo null when queried only with GET_SIGNING_CERTIFICATES.
         @Suppress("DEPRECATION")
         val legacyInfo = queryArchivePackageInfo(pm, apkFile.absolutePath, PackageManager.GET_SIGNATURES)
-        val fromLegacy = legacyInfo?.let { extractCertDigestsFromPackageInfo(it) }.orEmpty()
-        if (fromLegacy.isNotEmpty()) return fromLegacy
+        if (legacyInfo != null) {
+            val fromLegacy = extractCertDigestsFromPackageInfo(legacyInfo, "GET_SIGNATURES")
+            if (fromLegacy.digests.isNotEmpty()) {
+                return CertExtractionTrace(
+                    label = "Archive",
+                    digests = fromLegacy.digests,
+                    pmQuerySucceeded = true,
+                    sourceMethod = fromLegacy.sourceMethod,
+                    hasMultipleSigners = fromPrimary.hasMultipleSigners
+                )
+            }
+        }
 
         // Cryptographically verify APK Signature Scheme v3/v2 block directly (no unverified trust).
-        return SigningCertificateVerifier.extractVerifiedSignerCertsFromApk(apkFile, Build.VERSION.SDK_INT)
+        val fallback = SigningCertificateVerifier.extractVerifiedSignerCertsFromApkDetailed(
+            apkFile = apkFile,
+            runtimeSdkInt = Build.VERSION.SDK_INT
+        )
+        val fallbackDigests = fallback.certs
             .map { der -> SigningCertificateVerifier.digestCertificateDer(der) }
             .toSet()
+
+        return CertExtractionTrace(
+            label = "Archive",
+            digests = fallbackDigests,
+            pmQuerySucceeded = legacyInfo != null,
+            sourceMethod = if (fallbackDigests.isNotEmpty()) "v2v3Fallback:${fallback.schemeUsed}" else "none",
+            hasMultipleSigners = fromPrimary.hasMultipleSigners,
+            v2v3FallbackAttempted = true,
+            v2v3FallbackResult = fallback.detail
+        )
     }
 
-    private fun extractCertDigestsFromPackageInfo(info: PackageInfo): Set<CertificateDigest> {
+    private fun extractCertDigestsFromPackageInfo(
+        info: PackageInfo,
+        queryLabel: String
+    ): PackageInfoExtraction {
         val signingInfo = info.signingInfo
         if (signingInfo != null) {
-            val signers = if (signingInfo.hasMultipleSigners()) {
-                signingInfo.apkContentsSigners
-            } else {
-                val active = signingInfo.apkContentsSigners
-                if (!active.isNullOrEmpty()) {
-                    active
-                } else {
-                    // Use the latest (active) entry from the certificate history if apkContentsSigners is empty.
-                    signingInfo.signingCertificateHistory?.lastOrNull()?.let { arrayOf(it) }
-                }
+            val isMulti = signingInfo.hasMultipleSigners()
+            val activeSigners = signingInfo.apkContentsSigners
+            val historySigners = if (!isMulti) signingInfo.signingCertificateHistory else null
+
+            val (chosenSigners, chosenField) = when {
+                isMulti -> activeSigners to "$queryLabel:apkContentsSigners"
+                !activeSigners.isNullOrEmpty() -> activeSigners to "$queryLabel:apkContentsSigners"
+                !historySigners.isNullOrEmpty() -> arrayOf(historySigners.last()) to "$queryLabel:signingCertificateHistory"
+                else -> null to "$queryLabel:signingInfoEmpty"
             }
-            val digests = signers
-                ?.mapNotNull { sig -> runCatching { SigningCertificateVerifier.digestCertificateDer(sig.toByteArray()) }.getOrNull() }
+
+            val digests = chosenSigners
+                ?.mapNotNull { sig ->
+                    runCatching { SigningCertificateVerifier.digestCertificateDer(sig.toByteArray()) }.getOrNull()
+                }
                 ?.toSet()
                 .orEmpty()
-            if (digests.isNotEmpty()) return digests
+            if (digests.isNotEmpty()) {
+                return PackageInfoExtraction(
+                    digests = digests,
+                    sourceMethod = chosenField,
+                    hasMultipleSigners = isMulti
+                )
+            }
         }
 
         @Suppress("DEPRECATION")
-        return info.signatures
-            ?.mapNotNull { sig -> runCatching { SigningCertificateVerifier.digestCertificateDer(sig.toByteArray()) }.getOrNull() }
+        val legacyDigests = info.signatures
+            ?.mapNotNull { sig ->
+                runCatching { SigningCertificateVerifier.digestCertificateDer(sig.toByteArray()) }.getOrNull()
+            }
             ?.toSet()
             .orEmpty()
+
+        return PackageInfoExtraction(
+            digests = legacyDigests,
+            sourceMethod = if (legacyDigests.isNotEmpty()) "$queryLabel:signatures" else "$queryLabel:empty",
+            hasMultipleSigners = signingInfo?.hasMultipleSigners()
+        )
     }
 
     private fun queryArchivePackageInfo(

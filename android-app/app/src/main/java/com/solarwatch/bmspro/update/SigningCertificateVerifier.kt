@@ -17,11 +17,37 @@ data class CertificateDigest(
     val sha1Hex: String
 )
 
+data class ApkBlockVerificationResult(
+    val certs: List<ByteArray>,
+    val schemeUsed: String,
+    val detail: String
+)
+
+data class CertExtractionTrace(
+    val label: String,
+    val digests: Set<CertificateDigest>,
+    val pmQuerySucceeded: Boolean,
+    val sourceMethod: String,
+    val hasMultipleSigners: Boolean? = null,
+    val v2v3FallbackAttempted: Boolean = false,
+    val v2v3FallbackResult: String = "not_attempted"
+)
+
+data class CertVerificationReport(
+    val isValid: Boolean,
+    val failureStage: String?,
+    val installedTrace: CertExtractionTrace,
+    val archiveTrace: CertExtractionTrace,
+    val pinnedSha256: String,
+    val pinnedSha1: String,
+    val userMessage: String?
+)
+
 /**
  * Pure-JVM signing-certificate verification and cryptographic APK Signature Scheme v2/v3 verifier.
  *
- * Zero Android dependencies so fingerprint normalization, certificate comparison, and APK Signature
- * Block verification are directly unit-testable on the JVM.
+ * Zero Android dependencies so fingerprint normalization, certificate comparison, diagnostic
+ * reporting, and APK Signature Block verification are directly unit-testable on the JVM.
  */
 object SigningCertificateVerifier {
     // Public fingerprints of the original GIGAPOWERBMS release signing certificate (never secrets).
@@ -81,14 +107,148 @@ object SigningCertificateVerifier {
         )
     }
 
+    private fun formatDigestSet(digests: Set<CertificateDigest>): String {
+        if (digests.isEmpty()) return "NONE"
+        return digests.joinToString("; ") {
+            "SHA-256=${formatFingerprint(it.sha256Hex)}, SHA-1=${formatFingerprint(it.sha1Hex)}"
+        }
+    }
+
+    private fun formatTraceSummary(trace: CertExtractionTrace): String {
+        val multi = trace.hasMultipleSigners?.toString() ?: "n/a"
+        return "${trace.label}: pmOk=${trace.pmQuerySucceeded}, source=${trace.sourceMethod}, " +
+            "multiSigner=$multi, v2v3Tried=${trace.v2v3FallbackAttempted}, " +
+            "v2v3Result=${trace.v2v3FallbackResult}, certs=[${formatDigestSet(trace.digests)}]"
+    }
+
     /**
-     * Strictly verifies that:
-     * 1. Both the downloaded APK and installed app yielded at least one signing certificate digest.
-     * 2. The downloaded APK contains a signer matching BOTH the pinned trusted original SHA-256
-     *    and SHA-1 fingerprints.
-     * 3. That exact trusted signer matches the installed app's active signing certificate.
-     *
-     * Returns null when valid, or an explicit user-facing error message when verification fails.
+     * Formats a complete, safe (public fingerprints and stage statuses only) diagnostic summary
+     * for both passing and failing [CertVerificationReport] results.
+     */
+    fun formatDiagnosticReport(report: CertVerificationReport): String = buildString {
+        append("Cert Check: ").append(if (report.isValid) "PASS" else "FAIL")
+        if (!report.failureStage.isNullOrBlank()) {
+            append(" (Stage: ").append(report.failureStage).append(")")
+        }
+        append("\nPinned SHA-256: ").append(report.pinnedSha256.ifEmpty { "INVALID" })
+        append("\nPinned SHA-1: ").append(report.pinnedSha1.ifEmpty { "INVALID" })
+        append("\n").append(formatTraceSummary(report.installedTrace))
+        append("\n").append(formatTraceSummary(report.archiveTrace))
+    }
+
+    /**
+     * Evaluates extracted installed and archive signing certificates against BOTH the pinned
+     * original GIGAPOWERBMS fingerprints and each other, returning a safe diagnostic report
+     * (public fingerprints and stage statuses only — never private keys, tokens, or user data).
+     */
+    fun verifySignerDigestsDetailed(
+        installedTrace: CertExtractionTrace,
+        archiveTrace: CertExtractionTrace,
+        expectedSha256: String = TRUSTED_ORIGINAL_CERT_SHA256,
+        expectedSha1: String = TRUSTED_ORIGINAL_CERT_SHA1
+    ): CertVerificationReport {
+        val normExpected256 = normalizeFingerprint(expectedSha256)
+        val normExpected1 = normalizeFingerprint(expectedSha1)
+        val pinned256Fmt = formatFingerprint(normExpected256)
+        val pinned1Fmt = formatFingerprint(normExpected1)
+
+        fun fail(stage: String, reason: String, hint: String? = null): CertVerificationReport {
+            val diag = buildString {
+                append(reason)
+                if (!hint.isNullOrBlank()) {
+                    append("\n").append(hint)
+                }
+                append("\nStage: ").append(stage)
+                append("\nPinned SHA-256: ").append(pinned256Fmt.ifEmpty { "INVALID" })
+                append("\nPinned SHA-1: ").append(pinned1Fmt.ifEmpty { "INVALID" })
+                append("\n").append(formatTraceSummary(installedTrace))
+                append("\n").append(formatTraceSummary(archiveTrace))
+            }
+            return CertVerificationReport(
+                isValid = false,
+                failureStage = stage,
+                installedTrace = installedTrace,
+                archiveTrace = archiveTrace,
+                pinnedSha256 = pinned256Fmt,
+                pinnedSha1 = pinned1Fmt,
+                userMessage = diag
+            )
+        }
+
+        if (archiveTrace.digests.isEmpty()) {
+            return fail(
+                stage = "ARCHIVE_CERT_MISSING",
+                reason = "Downloaded APK signing certificate could not be extracted."
+            )
+        }
+        if (installedTrace.digests.isEmpty()) {
+            return fail(
+                stage = "INSTALLED_CERT_MISSING",
+                reason = "Installed app signing certificate could not be extracted."
+            )
+        }
+        if (!SHA256_REGEX.matches(normExpected256) || !SHA1_REGEX.matches(normExpected1)) {
+            return fail(
+                stage = "PINNED_CONFIG_INVALID",
+                reason = "Trusted certificate fingerprint configuration is invalid."
+            )
+        }
+
+        val normalizedArchive = archiveTrace.digests.map {
+            CertificateDigest(normalizeFingerprint(it.sha256Hex), normalizeFingerprint(it.sha1Hex))
+        }.toSet()
+        val normalizedInstalled = installedTrace.digests.map {
+            CertificateDigest(normalizeFingerprint(it.sha256Hex), normalizeFingerprint(it.sha1Hex))
+        }.toSet()
+
+        val archiveSha256Matches = normalizedArchive.any { it.sha256Hex == normExpected256 }
+        val archiveSha1Matches = normalizedArchive.any { it.sha1Hex == normExpected1 }
+        val trustedArchiveMatches = normalizedArchive.filter {
+            it.sha256Hex == normExpected256 && it.sha1Hex == normExpected1
+        }.toSet()
+
+        if (trustedArchiveMatches.isEmpty()) {
+            val stage = when {
+                !archiveSha256Matches && !archiveSha1Matches -> "ARCHIVE_SHA256_AND_SHA1_MISMATCH"
+                !archiveSha256Matches -> "ARCHIVE_SHA256_MISMATCH"
+                else -> "ARCHIVE_SHA1_MISMATCH"
+            }
+            return fail(
+                stage = stage,
+                reason = "Incompatible APK signing certificate: downloaded APK does not match the pinned GIGAPOWERBMS release certificate."
+            )
+        }
+
+        val installedMatchesPinned = normalizedInstalled.any {
+            it.sha256Hex == normExpected256 && it.sha1Hex == normExpected1
+        }
+        if (normalizedInstalled.intersect(trustedArchiveMatches).isEmpty()) {
+            val hint = if (!installedMatchesPinned) {
+                "Note: The installed app does NOT match the pinned original release certificate (it may be a debug-signed validation build)."
+            } else {
+                null
+            }
+            return fail(
+                stage = "INSTALLED_NOT_MATCHING_ARCHIVE",
+                reason = "Incompatible signing certificate: downloaded APK does not match the installed app certificate.",
+                hint = hint
+            )
+        }
+
+        return CertVerificationReport(
+            isValid = true,
+            failureStage = null,
+            installedTrace = installedTrace,
+            archiveTrace = archiveTrace,
+            pinnedSha256 = pinned256Fmt,
+            pinnedSha1 = pinned1Fmt,
+            userMessage = null
+        )
+    }
+
+    /**
+     * Strict convenience wrapper used by callers and unit tests.
+     * Returns null when valid, or an explicit diagnostic error message when verification fails.
      */
     fun verifySignerDigests(
         installedDigests: Set<CertificateDigest>,
@@ -96,76 +256,65 @@ object SigningCertificateVerifier {
         expectedSha256: String = TRUSTED_ORIGINAL_CERT_SHA256,
         expectedSha1: String = TRUSTED_ORIGINAL_CERT_SHA1
     ): String? {
-        if (archiveDigests.isEmpty()) {
-            return "Unable to verify APK signing certificate: no valid signer found in downloaded APK."
-        }
-        if (installedDigests.isEmpty()) {
-            return "Unable to verify APK signing certificate: unable to read installed app signing certificate."
-        }
-
-        val normExpected256 = normalizeFingerprint(expectedSha256)
-        val normExpected1 = normalizeFingerprint(expectedSha1)
-        if (!SHA256_REGEX.matches(normExpected256) || !SHA1_REGEX.matches(normExpected1)) {
-            return "Unable to verify APK signing certificate: invalid trusted fingerprint configuration."
-        }
-
-        val normalizedArchive = archiveDigests.map {
-            CertificateDigest(normalizeFingerprint(it.sha256Hex), normalizeFingerprint(it.sha1Hex))
-        }.toSet()
-        val normalizedInstalled = installedDigests.map {
-            CertificateDigest(normalizeFingerprint(it.sha256Hex), normalizeFingerprint(it.sha1Hex))
-        }.toSet()
-
-        val trustedArchiveMatches = normalizedArchive.filter {
-            it.sha256Hex == normExpected256 && it.sha1Hex == normExpected1
-        }.toSet()
-
-        if (trustedArchiveMatches.isEmpty()) {
-            val actualSample = normalizedArchive.first().sha256Hex
-            return "Incompatible APK signing certificate: expected SHA-256 ${formatFingerprint(normExpected256)}, " +
-                "got ${formatFingerprint(actualSample)}. Refusing APK to protect your Firebase session and local data."
-        }
-
-        if (normalizedInstalled.intersect(trustedArchiveMatches).isEmpty()) {
-            return "Incompatible signing certificate: downloaded APK does not match the installed app certificate. " +
-                "Refusing APK to protect your Firebase session and local data."
-        }
-
-        return null
+        return verifySignerDigestsDetailed(
+            installedTrace = CertExtractionTrace(
+                label = "Installed",
+                digests = installedDigests,
+                pmQuerySucceeded = installedDigests.isNotEmpty(),
+                sourceMethod = if (installedDigests.isNotEmpty()) "direct" else "none"
+            ),
+            archiveTrace = CertExtractionTrace(
+                label = "Archive",
+                digests = archiveDigests,
+                pmQuerySucceeded = archiveDigests.isNotEmpty(),
+                sourceMethod = if (archiveDigests.isNotEmpty()) "direct" else "none"
+            ),
+            expectedSha256 = expectedSha256,
+            expectedSha1 = expectedSha1
+        ).userMessage
     }
 
     /**
      * Cryptographically verifies an APK Signature Scheme v3 (preferred) or v2 block inside [apkFile]
-     * using standard `java.security` APIs (public key identity, `Signature.verify()`, and chunked
-     * Merkle-style APK content digest). Returns the DER-encoded bytes of each verified signer leaf
-     * certificate, or an empty list if no valid v2/v3 signature can be verified.
+     * with full stage diagnostics (never returning unverified certificates).
      */
-    fun extractVerifiedSignerCertsFromApk(
+    fun extractVerifiedSignerCertsFromApkDetailed(
         apkFile: File,
         runtimeSdkInt: Int? = null
-    ): List<ByteArray> {
-        if (!apkFile.exists() || !apkFile.isFile || !apkFile.canRead()) return emptyList()
+    ): ApkBlockVerificationResult {
+        if (!apkFile.exists() || !apkFile.isFile || !apkFile.canRead()) {
+            return ApkBlockVerificationResult(emptyList(), "none", "file_unreadable")
+        }
         return try {
             RandomAccessFile(apkFile, "r").use { raf ->
                 val fileSize = raf.length()
-                val eocdOffset = findEocdOffset(raf, fileSize) ?: return emptyList()
+                val eocdOffset = findEocdOffset(raf, fileSize)
+                    ?: return ApkBlockVerificationResult(emptyList(), "none", "no_zip_eocd")
                 val centralDirOffset = readUint32Le(raf, eocdOffset + ZIP_EOCD_CENTRAL_DIR_OFFSET_POS)
-                if (centralDirOffset == ZIP_ZIP64_SENTINEL || centralDirOffset < APK_SIG_BLOCK_MIN_SIZE) {
-                    return emptyList()
+                if (centralDirOffset == ZIP_ZIP64_SENTINEL) {
+                    return ApkBlockVerificationResult(emptyList(), "none", "zip64_unsupported")
                 }
-                if (centralDirOffset > eocdOffset) return emptyList()
+                if (centralDirOffset < APK_SIG_BLOCK_MIN_SIZE || centralDirOffset > eocdOffset) {
+                    return ApkBlockVerificationResult(emptyList(), "none", "invalid_cd_offset")
+                }
 
                 val magic = ByteArray(APK_SIG_BLOCK_MAGIC.size)
                 raf.seek(centralDirOffset - APK_SIG_BLOCK_MAGIC.size)
                 raf.readFully(magic)
-                if (!magic.contentEquals(APK_SIG_BLOCK_MAGIC)) return emptyList()
+                if (!magic.contentEquals(APK_SIG_BLOCK_MAGIC)) {
+                    return ApkBlockVerificationResult(emptyList(), "none", "no_apk_sig_block_magic")
+                }
 
                 val blockSizeFooter = readUint64Le(raf, centralDirOffset - 24L)
-                if (blockSizeFooter < 24L || blockSizeFooter > centralDirOffset - 8L) return emptyList()
+                if (blockSizeFooter < 24L || blockSizeFooter > centralDirOffset - 8L) {
+                    return ApkBlockVerificationResult(emptyList(), "none", "invalid_sig_block_footer")
+                }
 
                 val sigBlockStart = centralDirOffset - 8L - blockSizeFooter
                 val blockSizeHeader = readUint64Le(raf, sigBlockStart)
-                if (blockSizeHeader != blockSizeFooter) return emptyList()
+                if (blockSizeHeader != blockSizeFooter) {
+                    return ApkBlockVerificationResult(emptyList(), "none", "sig_block_size_mismatch")
+                }
 
                 val pairsEnd = centralDirOffset - 24L
                 var v2Block: ByteArray? = null
@@ -173,12 +322,18 @@ object SigningCertificateVerifier {
                 var pos = sigBlockStart + 8L
 
                 while (pos < pairsEnd) {
-                    if (pairsEnd - pos < 12L) return emptyList()
+                    if (pairsEnd - pos < 12L) {
+                        return ApkBlockVerificationResult(emptyList(), "none", "truncated_sig_pair")
+                    }
                     val pairLen = readUint64Le(raf, pos)
-                    if (pairLen < 4L || pairLen > pairsEnd - (pos + 8L)) return emptyList()
+                    if (pairLen < 4L || pairLen > pairsEnd - (pos + 8L)) {
+                        return ApkBlockVerificationResult(emptyList(), "none", "invalid_sig_pair_len")
+                    }
                     val pairId = readUint32Le(raf, pos + 8L)
                     val valueLenLong = pairLen - 4L
-                    if (valueLenLong > Int.MAX_VALUE.toLong()) return emptyList()
+                    if (valueLenLong > Int.MAX_VALUE.toLong()) {
+                        return ApkBlockVerificationResult(emptyList(), "none", "sig_pair_too_large")
+                    }
                     val valueStart = pos + 12L
                     if (pairId == APK_SIGNATURE_SCHEME_V3_BLOCK_ID && v3Block == null) {
                         val buf = ByteArray(valueLenLong.toInt())
@@ -194,10 +349,14 @@ object SigningCertificateVerifier {
                     pos = valueStart + valueLenLong
                 }
 
-                // Prefer v3 when present; fall back to v2 only if v3 yields no verified signer.
+                if (v3Block == null && v2Block == null) {
+                    return ApkBlockVerificationResult(emptyList(), "none", "no_v2_or_v3_block")
+                }
+
                 val digestCache = mutableMapOf<String, ByteArray>()
+                var v3Detail = "absent"
                 if (v3Block != null) {
-                    val v3Certs = verifySchemeBlock(
+                    val v3Res = verifySchemeBlock(
                         raf = raf,
                         fileSize = fileSize,
                         sigBlockStart = sigBlockStart,
@@ -208,10 +367,11 @@ object SigningCertificateVerifier {
                         runtimeSdkInt = runtimeSdkInt,
                         digestCache = digestCache
                     )
-                    if (v3Certs.isNotEmpty()) return v3Certs
+                    if (v3Res.certs.isNotEmpty()) return v3Res
+                    v3Detail = v3Res.detail
                 }
                 if (v2Block != null) {
-                    return verifySchemeBlock(
+                    val v2Res = verifySchemeBlock(
                         raf = raf,
                         fileSize = fileSize,
                         sigBlockStart = sigBlockStart,
@@ -222,13 +382,24 @@ object SigningCertificateVerifier {
                         runtimeSdkInt = runtimeSdkInt,
                         digestCache = digestCache
                     )
+                    if (v2Res.certs.isNotEmpty()) return v2Res
+                    return ApkBlockVerificationResult(
+                        certs = emptyList(),
+                        schemeUsed = "none",
+                        detail = "v3=$v3Detail, v2=${v2Res.detail}"
+                    )
                 }
-                emptyList()
+                ApkBlockVerificationResult(emptyList(), "none", "v3=$v3Detail, v2=absent")
             }
-        } catch (_: Throwable) {
-            emptyList()
+        } catch (t: Throwable) {
+            ApkBlockVerificationResult(emptyList(), "none", "exception:${t.javaClass.simpleName}")
         }
     }
+
+    fun extractVerifiedSignerCertsFromApk(
+        apkFile: File,
+        runtimeSdkInt: Int? = null
+    ): List<ByteArray> = extractVerifiedSignerCertsFromApkDetailed(apkFile, runtimeSdkInt).certs
 
     private fun verifySchemeBlock(
         raf: RandomAccessFile,
@@ -240,58 +411,88 @@ object SigningCertificateVerifier {
         isV3: Boolean,
         runtimeSdkInt: Int?,
         digestCache: MutableMap<String, ByteArray>
-    ): List<ByteArray> {
+    ): ApkBlockVerificationResult {
+        val scheme = if (isV3) "v3" else "v2"
         val root = ByteBuffer.wrap(blockBytes).order(ByteOrder.LITTLE_ENDIAN)
-        val signersBuf = readLengthPrefixedSlice(root) ?: return emptyList()
+        val signersBuf = readLengthPrefixedSlice(root)
+            ?: return ApkBlockVerificationResult(emptyList(), scheme, "bad_signers_seq")
         val verifiedCerts = mutableListOf<ByteArray>()
         val certFactory = CertificateFactory.getInstance("X.509")
+        var lastReason = "no_matching_signer"
 
         while (signersBuf.hasRemaining()) {
-            val signerBuf = readLengthPrefixedSlice(signersBuf) ?: return emptyList()
-            val signedDataBytes = readLengthPrefixedBytes(signerBuf) ?: return emptyList()
+            val signerBuf = readLengthPrefixedSlice(signersBuf)
+                ?: return ApkBlockVerificationResult(emptyList(), scheme, "bad_signer_entry")
+            val signedDataBytes = readLengthPrefixedBytes(signerBuf)
+                ?: return ApkBlockVerificationResult(emptyList(), scheme, "bad_signed_data")
             if (isV3) {
-                if (signerBuf.remaining() < 8) return emptyList()
+                if (signerBuf.remaining() < 8) {
+                    return ApkBlockVerificationResult(emptyList(), scheme, "bad_v3_sdk_range")
+                }
                 val minSdk = signerBuf.int
                 val maxSdk = signerBuf.int
                 if (runtimeSdkInt != null && (runtimeSdkInt < minSdk || runtimeSdkInt > maxSdk)) {
+                    lastReason = "sdk_range_skip($runtimeSdkInt not in $minSdk..$maxSdk)"
                     continue
                 }
             }
-            val signaturesBuf = readLengthPrefixedSlice(signerBuf) ?: return emptyList()
-            val publicKeyBytes = readLengthPrefixedBytes(signerBuf) ?: return emptyList()
+            val signaturesBuf = readLengthPrefixedSlice(signerBuf)
+                ?: return ApkBlockVerificationResult(emptyList(), scheme, "bad_signatures_seq")
+            val publicKeyBytes = readLengthPrefixedBytes(signerBuf)
+                ?: return ApkBlockVerificationResult(emptyList(), scheme, "bad_public_key")
 
             val signedDataBuf = ByteBuffer.wrap(signedDataBytes).order(ByteOrder.LITTLE_ENDIAN)
-            val digestsBuf = readLengthPrefixedSlice(signedDataBuf) ?: return emptyList()
-            val certsBuf = readLengthPrefixedSlice(signedDataBuf) ?: return emptyList()
-            val leafCertBytes = readLengthPrefixedBytes(certsBuf) ?: return emptyList()
+            val digestsBuf = readLengthPrefixedSlice(signedDataBuf)
+                ?: return ApkBlockVerificationResult(emptyList(), scheme, "bad_digests_seq")
+            val certsBuf = readLengthPrefixedSlice(signedDataBuf)
+                ?: return ApkBlockVerificationResult(emptyList(), scheme, "bad_certs_seq")
+            val leafCertBytes = readLengthPrefixedBytes(certsBuf)
+                ?: return ApkBlockVerificationResult(emptyList(), scheme, "bad_leaf_cert")
 
             val x509 = runCatching {
                 certFactory.generateCertificate(leafCertBytes.inputStream()) as X509Certificate
-            }.getOrNull() ?: return emptyList()
+            }.getOrNull() ?: return ApkBlockVerificationResult(emptyList(), scheme, "invalid_x509")
 
             if (!x509.publicKey.encoded.contentEquals(publicKeyBytes)) {
-                return emptyList()
+                return ApkBlockVerificationResult(emptyList(), scheme, "pubkey_mismatch")
             }
 
             val digestByAlgId = mutableMapOf<Long, ByteArray>()
             while (digestsBuf.hasRemaining()) {
-                val entry = readLengthPrefixedSlice(digestsBuf) ?: return emptyList()
-                if (entry.remaining() < 4) return emptyList()
+                val entry = readLengthPrefixedSlice(digestsBuf)
+                    ?: return ApkBlockVerificationResult(emptyList(), scheme, "bad_digest_entry")
+                if (entry.remaining() < 4) {
+                    return ApkBlockVerificationResult(emptyList(), scheme, "truncated_digest_alg")
+                }
                 val algId = entry.int.toLong() and 0xFFFFFFFFL
-                val digestBytes = readLengthPrefixedBytes(entry) ?: return emptyList()
+                val digestBytes = readLengthPrefixedBytes(entry)
+                    ?: return ApkBlockVerificationResult(emptyList(), scheme, "bad_digest_bytes")
                 digestByAlgId[algId] = digestBytes
             }
 
             var signerVerified = false
+            var signerReason = "no_supported_sig_alg"
             while (signaturesBuf.hasRemaining()) {
-                val entry = readLengthPrefixedSlice(signaturesBuf) ?: return emptyList()
-                if (entry.remaining() < 4) return emptyList()
+                val entry = readLengthPrefixedSlice(signaturesBuf)
+                    ?: return ApkBlockVerificationResult(emptyList(), scheme, "bad_sig_entry")
+                if (entry.remaining() < 4) {
+                    return ApkBlockVerificationResult(emptyList(), scheme, "truncated_sig_alg")
+                }
                 val algId = entry.int.toLong() and 0xFFFFFFFFL
-                val sigBytes = readLengthPrefixedBytes(entry) ?: return emptyList()
-                val spec = signatureAlgorithmSpec(algId) ?: continue
-                val expectedDigest = digestByAlgId[algId] ?: continue
+                val sigBytes = readLengthPrefixedBytes(entry)
+                    ?: return ApkBlockVerificationResult(emptyList(), scheme, "bad_sig_bytes")
+                val spec = signatureAlgorithmSpec(algId)
+                if (spec == null) {
+                    signerReason = "unsupported_alg(0x${algId.toString(16)})"
+                    continue
+                }
+                val expectedDigest = digestByAlgId[algId]
+                if (expectedDigest == null) {
+                    signerReason = "missing_digest(0x${algId.toString(16)})"
+                    continue
+                }
 
-                val sigOk = runCatching {
+                val sigAttempt = runCatching {
                     val sig = Signature.getInstance(spec.jcaSignatureName)
                     if (spec.pssParams != null) {
                         sig.setParameter(spec.pssParams)
@@ -299,9 +500,15 @@ object SigningCertificateVerifier {
                     sig.initVerify(x509.publicKey)
                     sig.update(signedDataBytes)
                     sig.verify(sigBytes)
-                }.getOrDefault(false)
-
-                if (!sigOk) continue
+                }
+                if (sigAttempt.isFailure) {
+                    signerReason = "jca_error(${sigAttempt.exceptionOrNull()?.javaClass?.simpleName})"
+                    continue
+                }
+                if (sigAttempt.getOrDefault(false) != true) {
+                    signerReason = "sig_verify_false(0x${algId.toString(16)})"
+                    continue
+                }
 
                 val actualDigest = digestCache.getOrPut(spec.digestAlgorithm) {
                     computeChunkedApkDigest(
@@ -316,6 +523,8 @@ object SigningCertificateVerifier {
                 if (MessageDigest.isEqual(actualDigest, expectedDigest)) {
                     signerVerified = true
                     break
+                } else {
+                    signerReason = "digest_mismatch(0x${algId.toString(16)})"
                 }
             }
 
@@ -323,10 +532,14 @@ object SigningCertificateVerifier {
                 verifiedCerts.add(leafCertBytes)
             } else {
                 // Fail closed if any signer for this SDK range fails verification.
-                return emptyList()
+                return ApkBlockVerificationResult(emptyList(), scheme, signerReason)
             }
         }
-        return verifiedCerts
+        return if (verifiedCerts.isNotEmpty()) {
+            ApkBlockVerificationResult(verifiedCerts, scheme, "verified($scheme,certs=${verifiedCerts.size})")
+        } else {
+            ApkBlockVerificationResult(emptyList(), scheme, lastReason)
+        }
     }
 
     private data class SigAlgSpec(
