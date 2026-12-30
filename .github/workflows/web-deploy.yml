@@ -15,6 +15,7 @@ on:
       - 'firebase-applet-config.json'
       - '.firebaserc'
       - 'scripts/generate-dashboard-manifest.mjs'
+      - 'scripts/generate-android-update-manifest.mjs'
       - 'scripts/verify-repo-security.sh'
       - '.github/workflows/web-deploy.yml'
   workflow_dispatch:
@@ -72,10 +73,21 @@ jobs:
       - name: Generate Android-compatible live dashboard manifest
         run: node scripts/generate-dashboard-manifest.mjs
 
+      - name: Generate Android OTA update manifest for Firebase Hosting
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MANIFEST_OUT: dist/android-update-manifest.json
+        run: node scripts/generate-android-update-manifest.mjs --fetch-latest
+
       - name: Validate built dist/ bundle
         run: |
           test -f dist/index.html
           test -f dist/dashboard-manifest.json
+          if [ -f dist/android-update-manifest.json ]; then
+            echo "Verified dist/android-update-manifest.json"
+          else
+            echo "::warning::dist/android-update-manifest.json was not generated (no published release or API error)."
+          fi
           echo "Verified dist/index.html and dist/dashboard-manifest.json"
           ls -lh dist/
 

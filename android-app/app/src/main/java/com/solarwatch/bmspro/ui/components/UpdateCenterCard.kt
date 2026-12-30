@@ -264,10 +264,12 @@ fun UpdateCenterCard(
                             fontSize = 14.sp
                         )
                         Text(
-                            text = "GIGAPOWERBMS · Official GitHub Releases",
+                            text = "GIGAPOWERBMS · ${state.updateSourceLabel}",
                             color = p.textMuted,
                             fontFamily = FontFamily.Monospace,
-                            fontSize = 10.sp
+                            fontSize = 10.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
@@ -359,6 +361,22 @@ fun UpdateCenterCard(
                     textMuted = p.textMuted,
                     textPrimary = p.textPrimary
                 )
+                UpdateMetaRow(
+                    label = "Metadata Source",
+                    value = state.updateSourceLabel,
+                    textMuted = p.textMuted,
+                    textPrimary = p.textPrimary
+                )
+                if (!state.lastDiagnosticSummary.isNullOrBlank()) {
+                    Text(
+                        text = "Diagnostic: ${state.lastDiagnosticSummary}",
+                        color = p.textMuted,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 9.sp,
+                        lineHeight = 13.sp,
+                        modifier = Modifier.fillMaxWidth().padding(top = 2.dp)
+                    )
+                }
             }
 
             if (!state.latestReleaseNotes.isNullOrBlank()) {

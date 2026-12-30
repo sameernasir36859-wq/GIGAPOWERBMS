@@ -23,6 +23,7 @@ on:
 
 permissions:
   contents: write
+  actions: write
 
 concurrency:
   group: gigapowerbms-android-release
@@ -622,11 +623,29 @@ jobs:
             sha256sum -c "SHA256SUMS.txt"
           )
           APK_SHA256="$(awk '{print $1}' "release-out/SHA256SUMS.txt")"
+          APK_BYTES="$(wc -c < "${OUT_APK}" | tr -d '[:space:]')"
           echo "apk_path=${OUT_APK}" >> "$GITHUB_OUTPUT"
           echo "sha_path=${OUT_APK}.sha256" >> "$GITHUB_OUTPUT"
           echo "sums_path=release-out/SHA256SUMS.txt" >> "$GITHUB_OUTPUT"
           echo "apk_sha256=${APK_SHA256}" >> "$GITHUB_OUTPUT"
+          echo "apk_bytes=${APK_BYTES}" >> "$GITHUB_OUTPUT"
           ls -lh release-out/
+
+      - name: Generate verified Android OTA update manifest
+        id: ota_manifest
+        if: steps.signing.outputs.signed == 'true' && steps.verify_apk.outputs.verified == 'true'
+        env:
+          MANIFEST_OUT: release-out/android-update-manifest.json
+          RELEASE_VERSION_CODE: ${{ steps.version.outputs.code }}
+          RELEASE_VERSION_NAME: ${{ steps.version.outputs.name }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+          RELEASE_TITLE: GIGAPOWERBMS v${{ steps.version.outputs.name }} (Build ${{ steps.version.outputs.code }})
+          RELEASE_PUBLISHED_AT: ${{ steps.version.outputs.date }}
+          RELEASE_APK_SIZE_BYTES: ${{ steps.pkg_release.outputs.apk_bytes }}
+          RELEASE_APK_SHA256: ${{ steps.pkg_release.outputs.apk_sha256 }}
+          RELEASE_CERT_SHA256: ${{ steps.verify_apk.outputs.cert_sha256 }}
+          RELEASE_CERT_SHA1: ${{ steps.verify_apk.outputs.cert_sha1 }}
+        run: node scripts/generate-android-update-manifest.mjs
 
       - name: Package Debug Validation APK (NOT a production release) & SHA-256 checksum
         if: steps.signing.outputs.signed != 'true'
@@ -696,6 +715,20 @@ jobs:
             ${{ steps.pkg_release.outputs.apk_path }}
             ${{ steps.pkg_release.outputs.sha_path }}
             ${{ steps.pkg_release.outputs.sums_path }}
+            release-out/android-update-manifest.json
+
+      - name: Trigger Firebase Hosting manifest deploy (preserves web dashboard bundle)
+        if: success() && steps.signing.outputs.is_release == 'true' && steps.signing.outputs.signed == 'true' && steps.verify_apk.outputs.verified == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if gh workflow run web-deploy.yml --repo "${REPO}" --ref main -f deploy_hosting=true -f hosting_channel=live; then
+            echo "Triggered web-deploy.yml to publish updated android-update-manifest.json to Firebase Hosting."
+          else
+            echo "::warning::Could not trigger web-deploy.yml automatically. Run 'Web Dashboard Build & Firebase Hosting Deploy' manually to publish android-update-manifest.json."
+          fi
 
       - name: Cleanup temporary credentials and decoded config
         if: always()

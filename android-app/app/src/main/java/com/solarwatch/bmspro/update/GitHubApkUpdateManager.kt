@@ -45,17 +45,31 @@ data class ReleaseUpdateInfo(
 )
 
 sealed class UpdateCheckResult {
-    data class UpdateAvailable(val release: ReleaseUpdateInfo) : UpdateCheckResult()
+    data class UpdateAvailable(
+        val release: ReleaseUpdateInfo,
+        val sourceLabel: String = AppUpdatePreferences.DEFAULT_UPDATE_SOURCE_LABEL,
+        val diagnosticDetail: String? = null
+    ) : UpdateCheckResult()
     data class UpToDate(
         val installedVersionName: String,
         val installedVersionCode: Int,
         val latestVersionName: String? = null,
         val latestVersionCode: Int? = null,
         val publishedAtIso: String? = null,
-        val releaseNotes: String? = null
+        val releaseNotes: String? = null,
+        val sourceLabel: String = AppUpdatePreferences.DEFAULT_UPDATE_SOURCE_LABEL,
+        val diagnosticDetail: String? = null
     ) : UpdateCheckResult()
-    data class Unavailable(val reason: String) : UpdateCheckResult()
-    data class Error(val message: String) : UpdateCheckResult()
+    data class Unavailable(
+        val reason: String,
+        val sourceLabel: String = AppUpdatePreferences.DEFAULT_UPDATE_SOURCE_LABEL,
+        val diagnosticDetail: String? = null
+    ) : UpdateCheckResult()
+    data class Error(
+        val message: String,
+        val sourceLabel: String = AppUpdatePreferences.DEFAULT_UPDATE_SOURCE_LABEL,
+        val diagnosticDetail: String? = null
+    ) : UpdateCheckResult()
 }
 
 data class DownloadProgress(
@@ -230,11 +244,386 @@ object ReleaseMetadataParser {
     }
 }
 
+sealed class ManifestParseResult {
+    data class Valid(val release: ReleaseUpdateInfo) : ManifestParseResult()
+    data class Invalid(val reason: String) : ManifestParseResult()
+}
+
 /**
- * Failure-isolated GitHub Release APK Update Manager.
+ * Pure-Kotlin helper for the Firebase Hosting `android-update-manifest.json` primary update source
+ * and GitHub Releases API rate-limit backoff calculations.
+ *
+ * Uses zero Android framework classes (including no `org.json.JSONObject`) so every validation rule
+ * runs cleanly inside plain JVM JUnit 4 unit tests.
+ */
+object UpdateManifestParser {
+    const val OFFICIAL_UPDATE_MANIFEST_URL =
+        "https://gen-lang-client-0588372091.web.app/android-update-manifest.json"
+    const val OFFICIAL_MANIFEST_HOST = "gen-lang-client-0588372091.web.app"
+    const val OFFICIAL_MANIFEST_PATH = "/android-update-manifest.json"
+    const val OFFICIAL_PACKAGE_NAME = "com.solarwatch.bmspro"
+    const val EXPECTED_SCHEMA_VERSION = 1
+
+    const val SOURCE_LABEL_MANIFEST = "Firebase Hosting Manifest (APK: GitHub Releases)"
+    const val SOURCE_LABEL_GITHUB_FALLBACK = "GitHub Releases API (Fallback)"
+    const val SOURCE_LABEL_GITHUB_CACHED_304 = "GitHub Releases API (Cached 304)"
+    const val SOURCE_LABEL_GITHUB_BACKOFF = "GitHub Releases API (Rate-Limit Backoff)"
+
+    const val MIN_BACKOFF_MS = 60_000L
+    const val MAX_BACKOFF_MS = 24L * 60L * 60L * 1000L
+    const val DEFAULT_BACKOFF_MS = 15L * 60L * 1000L
+
+    private val SHA256_REGEX = Regex("^[a-f0-9]{64}$")
+    private val SHA1_REGEX = Regex("^[a-f0-9]{40}$")
+
+    fun isAllowedManifestUrl(rawUrl: String?): Boolean {
+        if (rawUrl.isNullOrBlank()) return false
+        return try {
+            val uri = URL(rawUrl.trim())
+            uri.protocol.equals("https", ignoreCase = true) &&
+                uri.host.equals(OFFICIAL_MANIFEST_HOST, ignoreCase = true) &&
+                uri.path == OFFICIAL_MANIFEST_PATH &&
+                uri.userInfo == null
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun isJsonContentType(contentType: String?): Boolean {
+        if (contentType.isNullOrBlank()) return false
+        val mediaType = contentType.substringBefore(';').trim().lowercase(Locale.US)
+        return mediaType == "application/json" || mediaType.endsWith("+json")
+    }
+
+    private fun isOfficialGitHubReleaseDownloadUrl(rawUrl: String?): Boolean {
+        if (rawUrl.isNullOrBlank()) return false
+        if (!ReleaseMetadataParser.isAllowedHttpsUrl(rawUrl, requireOfficialRepoPathOnGitHub = true)) {
+            return false
+        }
+        return try {
+            val uri = URL(rawUrl.trim())
+            uri.host.equals("github.com", ignoreCase = true) &&
+                uri.path.lowercase(Locale.US)
+                    .startsWith("/${ReleaseMetadataParser.OFFICIAL_REPO_SLUG.lowercase(Locale.US)}/releases/download/")
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun parseManifestJson(
+        rawJson: String,
+        expectedPackage: String = OFFICIAL_PACKAGE_NAME
+    ): ManifestParseResult {
+        val trimmed = rawJson.trim()
+        if (!trimmed.startsWith("{")) {
+            return ManifestParseResult.Invalid("Manifest body is not a JSON object.")
+        }
+
+        val fields = try {
+            SimpleJsonObjectParser(trimmed).parseObject()
+        } catch (t: Throwable) {
+            return ManifestParseResult.Invalid("Manifest JSON parse error: ${t.message ?: "malformed JSON"}.")
+        }
+
+        val schemaVersion = (fields["schemaVersion"] as? Number)?.toLong()
+        if (schemaVersion != EXPECTED_SCHEMA_VERSION.toLong()) {
+            return ManifestParseResult.Invalid("Unsupported manifest schemaVersion=$schemaVersion.")
+        }
+
+        val pkg = (fields["packageName"] as? String)?.trim()
+        if (!pkg.isNullOrEmpty() && pkg != expectedPackage) {
+            return ManifestParseResult.Invalid("Manifest packageName mismatch (expected $expectedPackage, got $pkg).")
+        }
+
+        val sourceRepo = (fields["sourceRepo"] as? String)?.trim()
+        if (!sourceRepo.isNullOrEmpty() && !ReleaseMetadataParser.isOfficialRepoSlug(sourceRepo)) {
+            return ManifestParseResult.Invalid("Manifest sourceRepo is not the official repository.")
+        }
+
+        val versionCodeLong = (fields["versionCode"] as? Number)?.toLong()
+        val versionCodeDouble = (fields["versionCode"] as? Number)?.toDouble()
+        if (versionCodeLong == null || versionCodeLong <= 0L || versionCodeLong > Int.MAX_VALUE.toLong() ||
+            (versionCodeDouble != null && versionCodeDouble != versionCodeLong.toDouble())
+        ) {
+            return ManifestParseResult.Invalid("Manifest missing valid positive integer versionCode.")
+        }
+        val versionCode = versionCodeLong.toInt()
+
+        val tagName = (fields["tagName"] as? String)?.trim().orEmpty()
+        if (tagName.isEmpty()) {
+            return ManifestParseResult.Invalid("Manifest missing tagName.")
+        }
+
+        val releaseTitle = (fields["releaseTitle"] as? String)?.trim().orEmpty().ifEmpty { tagName }
+        val releaseNotes = (fields["releaseNotes"] as? String)?.trim().orEmpty()
+        val publishedAtIso = (fields["publishedAtIso"] as? String)?.trim().orEmpty()
+        val versionName = (fields["versionName"] as? String)?.trim().orEmpty()
+            .ifEmpty { ReleaseMetadataParser.extractVersionName(tagName, releaseTitle) }
+
+        val sha256 = (fields["sha256"] as? String)?.trim()?.lowercase(Locale.US).orEmpty()
+        if (!SHA256_REGEX.matches(sha256)) {
+            return ManifestParseResult.Invalid("Manifest missing valid 64-hex APK SHA-256 checksum.")
+        }
+
+        val apkDownloadUrl = (fields["apkDownloadUrl"] as? String)?.trim().orEmpty()
+        if (!isOfficialGitHubReleaseDownloadUrl(apkDownloadUrl)) {
+            return ManifestParseResult.Invalid("Manifest apkDownloadUrl is not an official HTTPS GitHub Releases download URL.")
+        }
+
+        val checksumsUrl = (fields["checksumsUrl"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+        if (checksumsUrl != null && !isOfficialGitHubReleaseDownloadUrl(checksumsUrl)) {
+            return ManifestParseResult.Invalid("Manifest checksumsUrl is not an official HTTPS GitHub Releases download URL.")
+        }
+
+        val sidecarUrl = (fields["sidecarSha256Url"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+        if (sidecarUrl != null && !isOfficialGitHubReleaseDownloadUrl(sidecarUrl)) {
+            return ManifestParseResult.Invalid("Manifest sidecarSha256Url is not an official HTTPS GitHub Releases download URL.")
+        }
+
+        val declaredCertSha256 = (fields["certSha256"] as? String)
+            ?.replace(":", "")?.replace(" ", "")?.trim()?.lowercase(Locale.US)
+        if (!declaredCertSha256.isNullOrEmpty()) {
+            if (!SHA256_REGEX.matches(declaredCertSha256) ||
+                !declaredCertSha256.equals(SigningCertificateVerifier.TRUSTED_ORIGINAL_CERT_SHA256, ignoreCase = true)
+            ) {
+                return ManifestParseResult.Invalid("Manifest signing certificate SHA-256 does not match pinned certificate.")
+            }
+        }
+
+        val declaredCertSha1 = (fields["certSha1"] as? String)
+            ?.replace(":", "")?.replace(" ", "")?.trim()?.lowercase(Locale.US)
+        if (!declaredCertSha1.isNullOrEmpty()) {
+            if (!SHA1_REGEX.matches(declaredCertSha1) ||
+                !declaredCertSha1.equals(SigningCertificateVerifier.TRUSTED_ORIGINAL_CERT_SHA1, ignoreCase = true)
+            ) {
+                return ManifestParseResult.Invalid("Manifest signing certificate SHA-1 does not match pinned certificate.")
+            }
+        }
+
+        val apkSizeBytes = (fields["apkSizeBytes"] as? Number)?.toLong()?.takeIf { it > 0L } ?: -1L
+
+        return ManifestParseResult.Valid(
+            ReleaseUpdateInfo(
+                versionName = versionName,
+                versionCode = versionCode,
+                tagName = tagName,
+                releaseTitle = releaseTitle,
+                releaseNotes = releaseNotes,
+                publishedAtIso = publishedAtIso,
+                apkDownloadUrl = apkDownloadUrl,
+                apkSizeBytes = apkSizeBytes,
+                sha256AssetUrl = checksumsUrl ?: sidecarUrl,
+                sidecarSha256AssetUrl = if (checksumsUrl != null) sidecarUrl else null,
+                expectedSha256 = sha256
+            )
+        )
+    }
+
+    fun parseRateLimitResetMs(
+        retryAfterHeader: String?,
+        rateLimitResetHeader: String?,
+        nowMs: Long,
+        defaultBackoffMs: Long = DEFAULT_BACKOFF_MS
+    ): Long {
+        val retrySeconds = retryAfterHeader?.trim()?.toLongOrNull()
+        if (retrySeconds != null && retrySeconds > 0L) {
+            val deltaMs = (retrySeconds * 1000L).coerceIn(MIN_BACKOFF_MS, MAX_BACKOFF_MS)
+            return nowMs + deltaMs
+        }
+        val resetEpochSeconds = rateLimitResetHeader?.trim()?.toLongOrNull()
+        if (resetEpochSeconds != null && resetEpochSeconds > 0L) {
+            val resetMs = resetEpochSeconds * 1000L
+            if (resetMs > nowMs) {
+                return (resetMs - nowMs).coerceIn(MIN_BACKOFF_MS, MAX_BACKOFF_MS) + nowMs
+            }
+        }
+        return nowMs + defaultBackoffMs.coerceIn(MIN_BACKOFF_MS, MAX_BACKOFF_MS)
+    }
+
+    fun formatWaitDuration(remainingMs: Long): String {
+        if (remainingMs < 60_000L) return "less than 1 min"
+        val totalMinutes = (remainingMs + 59_999L) / 60_000L
+        val hours = totalMinutes / 60L
+        val minutes = totalMinutes % 60L
+        return when {
+            hours > 0L && minutes > 0L -> "$hours hr $minutes min"
+            hours > 0L -> "$hours hr"
+            else -> "$minutes min"
+        }
+    }
+
+    /**
+     * Minimal RFC 8259 recursive-descent parser returning top-level object key/value pairs.
+     * Nested arrays/objects are parsed/skipped cleanly without failing on forward-compatible fields.
+     */
+    private class SimpleJsonObjectParser(private val src: String) {
+        private var pos = 0
+
+        fun parseObject(): Map<String, Any?> {
+            skipWhitespace()
+            expect('{')
+            val map = LinkedHashMap<String, Any?>()
+            skipWhitespace()
+            if (peek() == '}') {
+                pos++
+                return map
+            }
+            while (true) {
+                skipWhitespace()
+                val key = parseString()
+                skipWhitespace()
+                expect(':')
+                skipWhitespace()
+                val value = parseValue()
+                map[key] = value
+                skipWhitespace()
+                val ch = peek()
+                if (ch == ',') {
+                    pos++
+                } else if (ch == '}') {
+                    pos++
+                    return map
+                } else {
+                    throw IllegalArgumentException("Expected ',' or '}' at index $pos")
+                }
+            }
+        }
+
+        private fun parseValue(): Any? {
+            skipWhitespace()
+            return when (val ch = peek()) {
+                '"' -> parseString()
+                '{' -> parseObject()
+                '[' -> parseArray()
+                't' -> {
+                    consumeLiteral("true")
+                    true
+                }
+                'f' -> {
+                    consumeLiteral("false")
+                    false
+                }
+                'n' -> {
+                    consumeLiteral("null")
+                    null
+                }
+                '-', in '0'..'9' -> parseNumber()
+                else -> throw IllegalArgumentException("Unexpected char '$ch' at index $pos")
+            }
+        }
+
+        private fun parseArray(): List<Any?> {
+            expect('[')
+            val list = ArrayList<Any?>()
+            skipWhitespace()
+            if (peek() == ']') {
+                pos++
+                return list
+            }
+            while (true) {
+                skipWhitespace()
+                list.add(parseValue())
+                skipWhitespace()
+                val ch = peek()
+                if (ch == ',') {
+                    pos++
+                } else if (ch == ']') {
+                    pos++
+                    return list
+                } else {
+                    throw IllegalArgumentException("Expected ',' or ']' at index $pos")
+                }
+            }
+        }
+
+        private fun parseString(): String {
+            expect('"')
+            val sb = StringBuilder()
+            while (pos < src.length) {
+                val c = src[pos++]
+                if (c == '"') return sb.toString()
+                if (c == '\\') {
+                    if (pos >= src.length) throw IllegalArgumentException("Unterminated escape sequence")
+                    when (val esc = src[pos++]) {
+                        '"', '\\', '/' -> sb.append(esc)
+                        'b' -> sb.append('\b')
+                        'f' -> sb.append('\u000C')
+                        'n' -> sb.append('\n')
+                        'r' -> sb.append('\r')
+                        't' -> sb.append('\t')
+                        'u' -> {
+                            if (pos + 4 > src.length) throw IllegalArgumentException("Truncated \\u escape")
+                            val hex = src.substring(pos, pos + 4)
+                            sb.append(hex.toInt(16).toChar())
+                            pos += 4
+                        }
+                        else -> throw IllegalArgumentException("Invalid escape \\$esc")
+                    }
+                } else {
+                    sb.append(c)
+                }
+            }
+            throw IllegalArgumentException("Unterminated string literal")
+        }
+
+        private fun parseNumber(): Number {
+            val start = pos
+            if (peek() == '-') pos++
+            while (pos < src.length && src[pos].isDigit()) pos++
+            var isFloat = false
+            if (pos < src.length && src[pos] == '.') {
+                isFloat = true
+                pos++
+                while (pos < src.length && src[pos].isDigit()) pos++
+            }
+            if (pos < src.length && (src[pos] == 'e' || src[pos] == 'E')) {
+                isFloat = true
+                pos++
+                if (pos < src.length && (src[pos] == '+' || src[pos] == '-')) pos++
+                while (pos < src.length && src[pos].isDigit()) pos++
+            }
+            val token = src.substring(start, pos)
+            return if (isFloat) {
+                token.toDouble()
+            } else {
+                token.toLongOrNull() ?: token.toDouble()
+            }
+        }
+
+        private fun consumeLiteral(lit: String) {
+            if (!src.startsWith(lit, pos)) {
+                throw IllegalArgumentException("Expected '$lit' at index $pos")
+            }
+            pos += lit.length
+        }
+
+        private fun expect(ch: Char) {
+            if (pos >= src.length || src[pos] != ch) {
+                throw IllegalArgumentException("Expected '$ch' at index $pos")
+            }
+            pos++
+        }
+
+        private fun peek(): Char? = if (pos < src.length) src[pos] else null
+
+        private fun skipWhitespace() {
+            while (pos < src.length && src[pos].isWhitespace()) pos++
+        }
+    }
+}
+
+/**
+ * Failure-isolated GIGAPOWERBMS APK Update Manager.
+ *
+ * Metadata strategy (prevents GitHub API HTTP 403 rate limits):
+ * - Primary: Firebase Hosting `android-update-manifest.json` (served over HTTPS with JSON
+ *   Content-Type enforcement so SPA HTML rewrites fail fast and safely).
+ * - Fallback: Official GitHub Releases API ONLY when the Firebase manifest is unavailable,
+ *   using conditional `ETag`/`If-None-Match` requests and persistent `Retry-After` /
+ *   `X-RateLimit-Reset` backoff.
  *
  * Security & reliability guarantees:
- * - Restricts API and release asset downloads strictly to HTTPS and the official GIGAPOWERBMS repository.
+ * - APK downloads remain strictly restricted to HTTPS official GitHub Releases assets.
  * - Rejects draft releases, prereleases, and malformed metadata.
  * - Compares Android versionCode numerically (never compares version names alphabetically).
  * - Requires a valid published SHA-256 checksum (`SHA256SUMS.txt`, `GIGAPOWERBMS.apk.sha256`, or release notes)
@@ -244,7 +633,10 @@ object ReleaseMetadataParser {
  * - Confines temporary APK writes strictly inside `cacheDir/apk_updates/`.
  * - Never embeds GitHub tokens or modifies Firebase, BLE, gateway, or alarm state.
  */
-class GitHubApkUpdateManager(private val context: Context) {
+class GitHubApkUpdateManager(
+    private val context: Context,
+    private val prefs: AppUpdatePreferences = AppUpdatePreferences(context)
+) {
 
     companion object {
         private const val TAG = "GitHubApkUpdate"
@@ -304,38 +696,257 @@ class GitHubApkUpdateManager(private val context: Context) {
         throw IllegalStateException("Too many redirects while contacting GitHub Releases.")
     }
 
+    private fun openManifestConnection(rawUrl: String): HttpURLConnection {
+        if (!UpdateManifestParser.isAllowedManifestUrl(rawUrl)) {
+            throw SecurityException("Blocked untrusted or non-HTTPS update manifest URL.")
+        }
+        val conn = URL(rawUrl).openConnection() as HttpURLConnection
+        conn.instanceFollowRedirects = false
+        conn.connectTimeout = CONNECT_TIMEOUT_MS
+        conn.readTimeout = READ_TIMEOUT_MS
+        conn.setRequestProperty("Accept", "application/json")
+        conn.setRequestProperty("User-Agent", "GIGAPOWERBMS-Android/${BuildConfig.VERSION_NAME}")
+        conn.setRequestProperty("Cache-Control", "no-cache")
+        return conn
+    }
+
+    private fun openSafeConnectionWithHeaders(
+        rawUrl: String,
+        accept: String,
+        ifNoneMatch: String? = null
+    ): HttpURLConnection {
+        val conn = openSafeConnection(rawUrl, accept = accept)
+        if (!ifNoneMatch.isNullOrBlank()) {
+            conn.setRequestProperty("If-None-Match", ifNoneMatch.trim())
+        }
+        return conn
+    }
+
+    private fun followGitHubRedirectsWithEtag(
+        initialUrl: String,
+        accept: String,
+        ifNoneMatch: String?,
+        maxHops: Int = 4
+    ): HttpURLConnection {
+        var currentUrl = initialUrl
+        var sendEtag = ifNoneMatch
+        repeat(maxHops) {
+            val conn = openSafeConnectionWithHeaders(currentUrl, accept = accept, ifNoneMatch = sendEtag)
+            sendEtag = null
+            val code = conn.responseCode
+            if (code in 301..308) {
+                val location = conn.getHeaderField("Location")
+                conn.disconnect()
+                if (!ReleaseMetadataParser.isAllowedHttpsUrl(location, requireOfficialRepoPathOnGitHub = true)) {
+                    throw SecurityException("Update redirect rejected (unsupported host, repo, or scheme).")
+                }
+                currentUrl = location!!
+            } else {
+                return conn
+            }
+        }
+        throw IllegalStateException("Too many redirects while contacting GitHub Releases.")
+    }
+
+    private sealed class ManifestFetchOutcome {
+        data class Success(val release: ReleaseUpdateInfo, val diagnostic: String) : ManifestFetchOutcome()
+        data class Failure(val diagnostic: String) : ManifestFetchOutcome()
+    }
+
+    private fun fetchFirebaseHostingManifest(): ManifestFetchOutcome {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = openManifestConnection(UpdateManifestParser.OFFICIAL_UPDATE_MANIFEST_URL)
+            val status = conn.responseCode
+            val contentType = conn.contentType.orEmpty().ifBlank { "missing" }
+            if (status !in 200..299) {
+                val diag = "Manifest HTTP $status (Content-Type=$contentType)"
+                Log.w(TAG, "Primary update source unavailable: $diag; will fallback to GitHub Releases API.")
+                return ManifestFetchOutcome.Failure(diag)
+            }
+            if (!UpdateManifestParser.isJsonContentType(contentType)) {
+                val hint = if (contentType.contains("html", ignoreCase = true)) " (SPA rewrite)" else ""
+                val diag = "Manifest HTTP $status returned non-JSON Content-Type=$contentType$hint"
+                Log.w(TAG, "Primary update source rejected: $diag; will fallback to GitHub Releases API.")
+                return ManifestFetchOutcome.Failure(diag)
+            }
+            val bodyText = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            when (val parsed = UpdateManifestParser.parseManifestJson(bodyText, context.packageName)) {
+                is ManifestParseResult.Valid -> {
+                    val rel = parsed.release
+                    val diag = "Manifest HTTP $status (JSON, v${rel.versionName} code ${rel.versionCode})"
+                    Log.i(TAG, "Primary update source succeeded: $diag")
+                    ManifestFetchOutcome.Success(rel, diag)
+                }
+                is ManifestParseResult.Invalid -> {
+                    val diag = "Manifest HTTP $status invalid: ${parsed.reason}"
+                    Log.w(TAG, "Primary update source rejected: $diag; will fallback to GitHub Releases API.")
+                    ManifestFetchOutcome.Failure(diag)
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            val diag = "Manifest error: ${t.javaClass.simpleName}: ${t.message ?: "unreachable"}"
+            Log.w(TAG, "Primary update source failed: $diag; will fallback to GitHub Releases API.")
+            ManifestFetchOutcome.Failure(diag)
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
     suspend fun checkLatestRelease(
         repoSlug: String = BuildConfig.GITHUB_REPO.ifBlank { ReleaseMetadataParser.OFFICIAL_REPO_SLUG }
     ): UpdateCheckResult = withContext(Dispatchers.IO) {
         if (!hasActiveNetwork()) {
             return@withContext UpdateCheckResult.Error(
-                "No internet connection. Connect to Wi-Fi or mobile data to check for updates."
+                message = "No internet connection. Connect to Wi-Fi or mobile data to check for updates.",
+                sourceLabel = UpdateManifestParser.SOURCE_LABEL_MANIFEST,
+                diagnosticDetail = "Offline (no validated active network)"
             )
         }
         if (!ReleaseMetadataParser.isOfficialRepoSlug(repoSlug)) {
             return@withContext UpdateCheckResult.Error(
-                "Blocked update check: repository must be ${ReleaseMetadataParser.OFFICIAL_REPO_SLUG}."
+                message = "Blocked update check: repository must be ${ReleaseMetadataParser.OFFICIAL_REPO_SLUG}.",
+                sourceLabel = UpdateManifestParser.SOURCE_LABEL_MANIFEST,
+                diagnosticDetail = "Blocked untrusted repository slug"
+            )
+        }
+
+        // 1. Primary source: Firebase Hosting android-update-manifest.json (no GitHub API quota cost).
+        val manifestOutcome = fetchFirebaseHostingManifest()
+        if (manifestOutcome is ManifestFetchOutcome.Success) {
+            val rel = manifestOutcome.release
+            prefs.saveCachedLatestMeta(
+                versionName = rel.versionName,
+                versionCode = rel.versionCode,
+                publishedAtIso = rel.publishedAtIso,
+                releaseNotes = rel.releaseNotes
+            )
+            return@withContext if (!ReleaseMetadataParser.isNewerVersionCode(rel.versionCode, BuildConfig.VERSION_CODE)) {
+                UpdateCheckResult.UpToDate(
+                    installedVersionName = BuildConfig.VERSION_NAME,
+                    installedVersionCode = BuildConfig.VERSION_CODE,
+                    latestVersionName = rel.versionName,
+                    latestVersionCode = rel.versionCode,
+                    publishedAtIso = rel.publishedAtIso,
+                    releaseNotes = rel.releaseNotes,
+                    sourceLabel = UpdateManifestParser.SOURCE_LABEL_MANIFEST,
+                    diagnosticDetail = manifestOutcome.diagnostic
+                )
+            } else {
+                UpdateCheckResult.UpdateAvailable(
+                    release = rel,
+                    sourceLabel = UpdateManifestParser.SOURCE_LABEL_MANIFEST,
+                    diagnosticDetail = manifestOutcome.diagnostic
+                )
+            }
+        }
+
+        val manifestFailure = (manifestOutcome as ManifestFetchOutcome.Failure).diagnostic
+
+        // 2. Fallback source: GitHub Releases API (guarded by persistent rate-limit backoff + ETag).
+        val nowMs = System.currentTimeMillis()
+        val backoffUntil = prefs.getGitHubRateLimitUntilMs()
+        if (backoffUntil > nowMs) {
+            val waitText = UpdateManifestParser.formatWaitDuration(backoffUntil - nowMs)
+            val diag = "$manifestFailure; GitHub fallback paused for $waitText (rate-limit backoff active)"
+            Log.w(TAG, diag)
+            return@withContext UpdateCheckResult.Error(
+                message = "Firebase update manifest is not yet available, and GitHub API fallback is rate-limited. Retry in $waitText.",
+                sourceLabel = UpdateManifestParser.SOURCE_LABEL_GITHUB_BACKOFF,
+                diagnosticDetail = diag
             )
         }
 
         val apiUrl = "https://api.github.com/repos/${ReleaseMetadataParser.OFFICIAL_REPO_SLUG}/releases/latest"
+        val cachedEtag = prefs.getGitHubApiEtag()
         var conn: HttpURLConnection? = null
         try {
-            conn = followGitHubRedirects(
+            conn = followGitHubRedirectsWithEtag(
                 initialUrl = apiUrl,
-                accept = "application/vnd.github+json"
+                accept = "application/vnd.github+json",
+                ifNoneMatch = cachedEtag
             )
             val status = conn.responseCode
+            val contentType = conn.contentType.orEmpty().ifBlank { "missing" }
+            val responseEtag = conn.getHeaderField("ETag")
+            val rateRemaining = conn.getHeaderField("X-RateLimit-Remaining")
+            val rateReset = conn.getHeaderField("X-RateLimit-Reset")
+            val retryAfter = conn.getHeaderField("Retry-After")
+            val apiMeta = "GitHub HTTP $status (Content-Type=$contentType, " +
+                "etagSent=${cachedEtag != null}, etagReceived=${!responseEtag.isNullOrBlank()}, " +
+                "rateRemaining=${rateRemaining ?: "n/a"}, rateReset=${rateReset ?: "n/a"}, retryAfter=${retryAfter ?: "n/a"})"
+
+            if (status == HttpURLConnection.HTTP_NOT_MODIFIED) {
+                prefs.clearGitHubRateLimitBackoff()
+                val diag = "$manifestFailure; $apiMeta — 304 Not Modified"
+                Log.i(TAG, "Update check fallback used cached state: $diag")
+                val cachedRelease = prefs.loadCachedRelease()
+                if (cachedRelease != null &&
+                    ReleaseMetadataParser.isNewerVersionCode(cachedRelease.versionCode, BuildConfig.VERSION_CODE)
+                ) {
+                    return@withContext UpdateCheckResult.UpdateAvailable(
+                        release = cachedRelease,
+                        sourceLabel = UpdateManifestParser.SOURCE_LABEL_GITHUB_CACHED_304,
+                        diagnosticDetail = diag
+                    )
+                }
+                val latestMeta = prefs.loadCachedLatestMeta()
+                return@withContext UpdateCheckResult.UpToDate(
+                    installedVersionName = BuildConfig.VERSION_NAME,
+                    installedVersionCode = BuildConfig.VERSION_CODE,
+                    latestVersionName = latestMeta?.versionName ?: BuildConfig.VERSION_NAME,
+                    latestVersionCode = latestMeta?.versionCode ?: BuildConfig.VERSION_CODE,
+                    publishedAtIso = latestMeta?.publishedAtIso,
+                    releaseNotes = latestMeta?.releaseNotes,
+                    sourceLabel = UpdateManifestParser.SOURCE_LABEL_GITHUB_CACHED_304,
+                    diagnosticDetail = diag
+                )
+            }
+
+            if (status == HttpURLConnection.HTTP_FORBIDDEN || status == 429) {
+                val resetUntil = UpdateManifestParser.parseRateLimitResetMs(
+                    retryAfterHeader = retryAfter,
+                    rateLimitResetHeader = rateReset,
+                    nowMs = nowMs
+                )
+                prefs.setGitHubRateLimitUntilMs(resetUntil)
+                val waitText = UpdateManifestParser.formatWaitDuration(resetUntil - nowMs)
+                val diag = "$manifestFailure; $apiMeta — backoff set for $waitText"
+                Log.w(TAG, diag)
+                return@withContext UpdateCheckResult.Error(
+                    message = "GitHub API rate limit reached (HTTP $status) while Firebase manifest was unavailable. Automatic fallback paused for $waitText.",
+                    sourceLabel = UpdateManifestParser.SOURCE_LABEL_GITHUB_BACKOFF,
+                    diagnosticDetail = diag
+                )
+            }
+
             if (status == 404) {
+                val diag = "$manifestFailure; $apiMeta"
+                Log.w(TAG, diag)
                 return@withContext UpdateCheckResult.Unavailable(
-                    ReleaseMetadataParser.mapHttpStatusError(status)
+                    reason = ReleaseMetadataParser.mapHttpStatusError(status),
+                    sourceLabel = UpdateManifestParser.SOURCE_LABEL_GITHUB_FALLBACK,
+                    diagnosticDetail = diag
                 )
             }
             if (status !in 200..299) {
+                val diag = "$manifestFailure; $apiMeta"
+                Log.w(TAG, diag)
                 return@withContext UpdateCheckResult.Error(
-                    ReleaseMetadataParser.mapHttpStatusError(status)
+                    message = ReleaseMetadataParser.mapHttpStatusError(status),
+                    sourceLabel = UpdateManifestParser.SOURCE_LABEL_GITHUB_FALLBACK,
+                    diagnosticDetail = diag
                 )
             }
+
+            prefs.clearGitHubRateLimitBackoff()
+            if (!responseEtag.isNullOrBlank()) {
+                prefs.setGitHubApiEtag(responseEtag)
+            }
+            val diag = "$manifestFailure; $apiMeta"
+            Log.i(TAG, "Update check succeeded via GitHub fallback: $diag")
 
             val bodyText = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
             val json = JSONObject(bodyText)
@@ -344,7 +955,9 @@ class GitHubApkUpdateManager(private val context: Context) {
             val isPrerelease = json.optBoolean("prerelease", false)
             if (!ReleaseMetadataParser.isProductionRelease(isDraft, isPrerelease)) {
                 return@withContext UpdateCheckResult.Unavailable(
-                    "Latest GitHub release is a draft or prerelease and was skipped for safety."
+                    reason = "Latest GitHub release is a draft or prerelease and was skipped for safety.",
+                    sourceLabel = UpdateManifestParser.SOURCE_LABEL_GITHUB_FALLBACK,
+                    diagnosticDetail = diag
                 )
             }
 
@@ -354,7 +967,11 @@ class GitHubApkUpdateManager(private val context: Context) {
             val publishedAt = json.optString("published_at", "").trim()
 
             if (tagName.isEmpty()) {
-                return@withContext UpdateCheckResult.Error("Malformed release metadata: missing tag_name.")
+                return@withContext UpdateCheckResult.Error(
+                    message = "Malformed release metadata: missing tag_name.",
+                    sourceLabel = UpdateManifestParser.SOURCE_LABEL_GITHUB_FALLBACK,
+                    diagnosticDetail = diag
+                )
             }
 
             val assets = json.optJSONArray("assets")
@@ -388,17 +1005,27 @@ class GitHubApkUpdateManager(private val context: Context) {
 
             if (apkUrl == null) {
                 return@withContext UpdateCheckResult.Unavailable(
-                    "Latest GitHub Release does not contain the official ${ReleaseMetadataParser.OFFICIAL_APK_FILENAME} asset."
+                    reason = "Latest GitHub Release does not contain the official ${ReleaseMetadataParser.OFFICIAL_APK_FILENAME} asset.",
+                    sourceLabel = UpdateManifestParser.SOURCE_LABEL_GITHUB_FALLBACK,
+                    diagnosticDetail = diag
                 )
             }
 
             val remoteCode = ReleaseMetadataParser.extractVersionCode(tagName, releaseNotes)
                 ?: return@withContext UpdateCheckResult.Error(
-                    "Malformed release metadata: missing valid numeric versionCode."
+                    message = "Malformed release metadata: missing valid numeric versionCode.",
+                    sourceLabel = UpdateManifestParser.SOURCE_LABEL_GITHUB_FALLBACK,
+                    diagnosticDetail = diag
                 )
 
             val versionName = ReleaseMetadataParser.extractVersionName(tagName, releaseTitle)
             val bodySha = ReleaseMetadataParser.extractSha256FromReleaseBody(releaseNotes)
+            prefs.saveCachedLatestMeta(
+                versionName = versionName,
+                versionCode = remoteCode,
+                publishedAtIso = publishedAt,
+                releaseNotes = releaseNotes
+            )
 
             if (!ReleaseMetadataParser.isNewerVersionCode(remoteCode, BuildConfig.VERSION_CODE)) {
                 return@withContext UpdateCheckResult.UpToDate(
@@ -407,12 +1034,14 @@ class GitHubApkUpdateManager(private val context: Context) {
                     latestVersionName = versionName,
                     latestVersionCode = remoteCode,
                     publishedAtIso = publishedAt,
-                    releaseNotes = releaseNotes
+                    releaseNotes = releaseNotes,
+                    sourceLabel = UpdateManifestParser.SOURCE_LABEL_GITHUB_FALLBACK,
+                    diagnosticDetail = diag
                 )
             }
 
             UpdateCheckResult.UpdateAvailable(
-                ReleaseUpdateInfo(
+                release = ReleaseUpdateInfo(
                     versionName = versionName,
                     versionCode = remoteCode,
                     tagName = tagName,
@@ -424,12 +1053,20 @@ class GitHubApkUpdateManager(private val context: Context) {
                     sha256AssetUrl = checksumsTxtUrl ?: sidecarShaUrl,
                     sidecarSha256AssetUrl = if (checksumsTxtUrl != null) sidecarShaUrl else null,
                     expectedSha256 = bodySha
-                )
+                ),
+                sourceLabel = UpdateManifestParser.SOURCE_LABEL_GITHUB_FALLBACK,
+                diagnosticDetail = diag
             )
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
-            UpdateCheckResult.Error(ReleaseMetadataParser.mapNetworkError(t, "checking for updates"))
+            val diag = "$manifestFailure; GitHub fallback error: ${t.javaClass.simpleName}: ${t.message ?: "unknown"}"
+            Log.w(TAG, diag)
+            UpdateCheckResult.Error(
+                message = ReleaseMetadataParser.mapNetworkError(t, "checking for updates"),
+                sourceLabel = UpdateManifestParser.SOURCE_LABEL_GITHUB_FALLBACK,
+                diagnosticDetail = diag
+            )
         } finally {
             conn?.disconnect()
         }

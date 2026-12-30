@@ -50,7 +50,9 @@ data class AppUpdateUiState(
     val latestKnownVersionCode: Int? = null,
     val latestPublishedAtIso: String? = null,
     val latestReleaseNotes: String? = null,
-    val statusMessage: String = "Tap Check for Updates to query GitHub Releases.",
+    val statusMessage: String = "Tap Check for Updates to query Firebase Hosting manifest.",
+    val updateSourceLabel: String = AppUpdatePreferences.DEFAULT_UPDATE_SOURCE_LABEL,
+    val lastDiagnosticSummary: String? = null,
     val downloadPhase: UpdateDownloadPhase = UpdateDownloadPhase.IDLE,
     val progressPercent: Int = 0,
     val downloadedBytes: Long = 0L,
@@ -95,7 +97,7 @@ class AppUpdateCoordinator private constructor(context: Context) {
 
     private val appContext = context.applicationContext
     private val prefs = AppUpdatePreferences(appContext)
-    private val manager = GitHubApkUpdateManager(appContext)
+    private val manager = GitHubApkUpdateManager(appContext, prefs)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private var activeCheckJob: Job? = null
@@ -109,6 +111,9 @@ class AppUpdateCoordinator private constructor(context: Context) {
         val autoEnabled = prefs.isAutoCheckEnabled()
         val lastChecked = prefs.getLastCheckedAtMs()
         val lastSuccess = prefs.getLastSuccessfulCheckAtMs()
+        val lastSource = prefs.getLastUpdateSource()
+        val lastDiag = prefs.getLastUpdateDiagnostic()
+        val cachedLatest = prefs.loadCachedLatestMeta()
         val cached = prefs.loadCachedRelease()
         val validCached = cached?.takeIf {
             ReleaseMetadataParser.isNewerVersionCode(it.versionCode, BuildConfig.VERSION_CODE)
@@ -127,6 +132,8 @@ class AppUpdateCoordinator private constructor(context: Context) {
                 latestPublishedAtIso = validCached.publishedAtIso,
                 latestReleaseNotes = validCached.releaseNotes,
                 statusMessage = "New update v${validCached.versionName} (code ${validCached.versionCode}) available.",
+                updateSourceLabel = lastSource,
+                lastDiagnosticSummary = lastDiag,
                 lastCheckedAtMs = lastChecked,
                 lastSuccessfulCheckAtMs = lastSuccess,
                 autoCheckEnabled = autoEnabled
@@ -134,7 +141,13 @@ class AppUpdateCoordinator private constructor(context: Context) {
         } else {
             AppUpdateUiState(
                 checkStatus = if (lastSuccess > 0L) UpdateCheckStatus.UP_TO_DATE else UpdateCheckStatus.IDLE,
+                latestKnownVersionName = cachedLatest?.versionName,
+                latestKnownVersionCode = cachedLatest?.versionCode,
+                latestPublishedAtIso = cachedLatest?.publishedAtIso,
+                latestReleaseNotes = cachedLatest?.releaseNotes,
                 statusMessage = if (lastSuccess > 0L) "No new version available." else "Not checked yet.",
+                updateSourceLabel = lastSource,
+                lastDiagnosticSummary = lastDiag,
                 lastCheckedAtMs = lastChecked,
                 lastSuccessfulCheckAtMs = lastSuccess,
                 autoCheckEnabled = autoEnabled
@@ -184,7 +197,7 @@ class AppUpdateCoordinator private constructor(context: Context) {
         _state.update {
             it.copy(
                 checkStatus = UpdateCheckStatus.CHECKING,
-                statusMessage = "Checking GitHub Releases…",
+                statusMessage = "Checking Firebase Hosting update manifest…",
                 errorMessage = if (manual) null else it.errorMessage
             )
         }
@@ -197,6 +210,8 @@ class AppUpdateCoordinator private constructor(context: Context) {
                 val rel = result.release
                 prefs.recordCheckAttempt(now, succeeded = true)
                 prefs.saveCachedRelease(rel)
+                prefs.setLastUpdateSource(result.sourceLabel)
+                prefs.setLastUpdateDiagnostic(result.diagnosticDetail)
                 _state.update { cur ->
                     val samePending = cur.availableRelease?.versionCode == rel.versionCode
                     cur.copy(
@@ -207,6 +222,8 @@ class AppUpdateCoordinator private constructor(context: Context) {
                         latestPublishedAtIso = rel.publishedAtIso,
                         latestReleaseNotes = rel.releaseNotes,
                         statusMessage = "NEW GIGAPOWERBMS UPDATE AVAILABLE: v${rel.versionName} (code ${rel.versionCode})",
+                        updateSourceLabel = result.sourceLabel,
+                        lastDiagnosticSummary = result.diagnosticDetail,
                         errorMessage = null,
                         lastCheckedAtMs = now,
                         lastSuccessfulCheckAtMs = now,
@@ -220,6 +237,8 @@ class AppUpdateCoordinator private constructor(context: Context) {
             is UpdateCheckResult.UpToDate -> {
                 prefs.recordCheckAttempt(now, succeeded = true)
                 prefs.clearCachedRelease()
+                prefs.setLastUpdateSource(result.sourceLabel)
+                prefs.setLastUpdateDiagnostic(result.diagnosticDetail)
                 manager.cleanupCacheDir()
                 _state.update {
                     it.copy(
@@ -230,6 +249,8 @@ class AppUpdateCoordinator private constructor(context: Context) {
                         latestPublishedAtIso = result.publishedAtIso,
                         latestReleaseNotes = result.releaseNotes,
                         statusMessage = "Up to date (v${result.installedVersionName}, code ${result.installedVersionCode}).",
+                        updateSourceLabel = result.sourceLabel,
+                        lastDiagnosticSummary = result.diagnosticDetail,
                         downloadPhase = UpdateDownloadPhase.IDLE,
                         progressPercent = 0,
                         downloadedBytes = 0L,
@@ -247,10 +268,14 @@ class AppUpdateCoordinator private constructor(context: Context) {
 
             is UpdateCheckResult.Unavailable -> {
                 prefs.recordCheckAttempt(now, succeeded = false)
+                prefs.setLastUpdateSource(result.sourceLabel)
+                prefs.setLastUpdateDiagnostic(result.diagnosticDetail)
                 _state.update {
                     it.copy(
                         checkStatus = UpdateCheckStatus.UNAVAILABLE,
                         statusMessage = result.reason,
+                        updateSourceLabel = result.sourceLabel,
+                        lastDiagnosticSummary = result.diagnosticDetail,
                         errorMessage = result.reason,
                         lastCheckedAtMs = now
                     )
@@ -259,10 +284,14 @@ class AppUpdateCoordinator private constructor(context: Context) {
 
             is UpdateCheckResult.Error -> {
                 prefs.recordCheckAttempt(now, succeeded = false)
+                prefs.setLastUpdateSource(result.sourceLabel)
+                prefs.setLastUpdateDiagnostic(result.diagnosticDetail)
                 _state.update {
                     it.copy(
                         checkStatus = UpdateCheckStatus.ERROR,
                         statusMessage = "Update check failed.",
+                        updateSourceLabel = result.sourceLabel,
+                        lastDiagnosticSummary = result.diagnosticDetail,
                         errorMessage = result.message,
                         lastCheckedAtMs = now
                     )

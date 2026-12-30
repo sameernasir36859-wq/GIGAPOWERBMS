@@ -85,9 +85,86 @@ class AppUpdatePreferences(context: Context) {
             .apply()
     }
 
+    fun getGitHubApiEtag(): String? = prefs.getString(KEY_GITHUB_API_ETAG, null)?.takeIf { it.isNotBlank() }
+
+    fun setGitHubApiEtag(etag: String?) {
+        val editor = prefs.edit()
+        if (etag.isNullOrBlank()) {
+            editor.remove(KEY_GITHUB_API_ETAG)
+        } else {
+            editor.putString(KEY_GITHUB_API_ETAG, etag.trim())
+        }
+        editor.apply()
+    }
+
+    fun getGitHubRateLimitUntilMs(): Long = prefs.getLong(KEY_GITHUB_RATE_LIMIT_UNTIL_MS, 0L)
+
+    fun setGitHubRateLimitUntilMs(untilMs: Long) {
+        prefs.edit().putLong(KEY_GITHUB_RATE_LIMIT_UNTIL_MS, untilMs.coerceAtLeast(0L)).apply()
+    }
+
+    fun clearGitHubRateLimitBackoff() {
+        prefs.edit().remove(KEY_GITHUB_RATE_LIMIT_UNTIL_MS).apply()
+    }
+
+    fun getLastUpdateSource(): String =
+        prefs.getString(KEY_LAST_UPDATE_SOURCE, DEFAULT_UPDATE_SOURCE_LABEL)
+            ?.takeIf { it.isNotBlank() }
+            ?: DEFAULT_UPDATE_SOURCE_LABEL
+
+    fun setLastUpdateSource(label: String) {
+        prefs.edit().putString(KEY_LAST_UPDATE_SOURCE, label.trim()).apply()
+    }
+
+    fun getLastUpdateDiagnostic(): String? =
+        prefs.getString(KEY_LAST_UPDATE_DIAGNOSTIC, null)?.takeIf { it.isNotBlank() }
+
+    fun setLastUpdateDiagnostic(summary: String?) {
+        val editor = prefs.edit()
+        if (summary.isNullOrBlank()) {
+            editor.remove(KEY_LAST_UPDATE_DIAGNOSTIC)
+        } else {
+            editor.putString(KEY_LAST_UPDATE_DIAGNOSTIC, summary.trim())
+        }
+        editor.apply()
+    }
+
+    fun saveCachedLatestMeta(
+        versionName: String?,
+        versionCode: Int?,
+        publishedAtIso: String?,
+        releaseNotes: String?
+    ) {
+        val editor = prefs.edit()
+        if (versionName.isNullOrBlank()) editor.remove(KEY_LATEST_VERSION_NAME) else editor.putString(KEY_LATEST_VERSION_NAME, versionName)
+        if (versionCode == null || versionCode <= 0) editor.remove(KEY_LATEST_VERSION_CODE) else editor.putInt(KEY_LATEST_VERSION_CODE, versionCode)
+        if (publishedAtIso.isNullOrBlank()) editor.remove(KEY_LATEST_PUBLISHED_AT) else editor.putString(KEY_LATEST_PUBLISHED_AT, publishedAtIso)
+        if (releaseNotes.isNullOrBlank()) editor.remove(KEY_LATEST_NOTES) else editor.putString(KEY_LATEST_NOTES, releaseNotes)
+        editor.apply()
+    }
+
+    fun loadCachedLatestMeta(): CachedLatestMeta? {
+        val code = prefs.getInt(KEY_LATEST_VERSION_CODE, 0).takeIf { it > 0 } ?: return null
+        val name = prefs.getString(KEY_LATEST_VERSION_NAME, null)?.takeIf { it.isNotBlank() } ?: return null
+        return CachedLatestMeta(
+            versionName = name,
+            versionCode = code,
+            publishedAtIso = prefs.getString(KEY_LATEST_PUBLISHED_AT, null),
+            releaseNotes = prefs.getString(KEY_LATEST_NOTES, null)
+        )
+    }
+
+    data class CachedLatestMeta(
+        val versionName: String,
+        val versionCode: Int,
+        val publishedAtIso: String?,
+        val releaseNotes: String?
+    )
+
     companion object {
         const val PREFS_NAME = "gigapowerbms_update_prefs"
         const val AUTO_CHECK_COOLDOWN_MS = 30L * 60L * 1000L
+        const val DEFAULT_UPDATE_SOURCE_LABEL = "Firebase Hosting Manifest (APK: GitHub Releases)"
 
         private const val KEY_AUTO_CHECK_ENABLED = "auto_check_enabled"
         private const val KEY_LAST_CHECKED_MS = "last_checked_ms"
@@ -105,5 +182,14 @@ class AppUpdatePreferences(context: Context) {
         private const val KEY_CACHED_SHA_URL = "cached_sha_url"
         private const val KEY_CACHED_SIDECAR_SHA_URL = "cached_sidecar_sha_url"
         private const val KEY_CACHED_EXPECTED_SHA = "cached_expected_sha"
+
+        private const val KEY_GITHUB_API_ETAG = "github_api_etag"
+        private const val KEY_GITHUB_RATE_LIMIT_UNTIL_MS = "github_rate_limit_until_ms"
+        private const val KEY_LAST_UPDATE_SOURCE = "last_update_source"
+        private const val KEY_LAST_UPDATE_DIAGNOSTIC = "last_update_diagnostic"
+        private const val KEY_LATEST_VERSION_NAME = "cached_latest_version_name"
+        private const val KEY_LATEST_VERSION_CODE = "cached_latest_version_code"
+        private const val KEY_LATEST_PUBLISHED_AT = "cached_latest_published_at"
+        private const val KEY_LATEST_NOTES = "cached_latest_notes"
     }
 }
