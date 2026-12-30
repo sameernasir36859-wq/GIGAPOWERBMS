@@ -19,7 +19,6 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.solarwatch.bmspro.MainActivity
-import com.solarwatch.bmspro.R
 import java.util.concurrent.TimeUnit
 
 /**
@@ -80,7 +79,7 @@ class AppUpdateCheckWorker(
         )
 
         val notification = NotificationCompat.Builder(applicationContext, CHANNEL_ID)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(android.R.drawable.stat_sys_download_done)
             .setContentTitle("NEW GIGAPOWERBMS UPDATE AVAILABLE")
             .setContentText("Version ${release.versionName} (code ${release.versionCode}) is ready to verify & install.")
             .setStyle(

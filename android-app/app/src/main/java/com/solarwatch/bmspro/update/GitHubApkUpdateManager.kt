@@ -38,6 +38,7 @@ data class ReleaseUpdateInfo(
     val apkDownloadUrl: String,
     val apkSizeBytes: Long = -1L,
     val sha256AssetUrl: String?,
+    val sidecarSha256AssetUrl: String? = null,
     val expectedSha256: String? = null
 )
 
@@ -136,8 +137,12 @@ object ReleaseMetadataParser {
 
     fun extractVersionCode(tagName: String, releaseNotes: String): Int? {
         val fromBody = VERSION_CODE_BODY_REGEX.find(releaseNotes)?.groupValues?.getOrNull(1)?.toIntOrNull()
-        if (fromBody != null && fromBody > 0) return fromBody
         val fromTag = TAG_CODE_REGEX.find(tagName.trim())?.groupValues?.getOrNull(1)?.toIntOrNull()
+        // Reject contradictory metadata when both body and tag specify different positive codes.
+        if (fromBody != null && fromBody > 0 && fromTag != null && fromTag > 0 && fromBody != fromTag) {
+            return null
+        }
+        if (fromBody != null && fromBody > 0) return fromBody
         if (fromTag != null && fromTag > 0) return fromTag
         return null
     }
@@ -380,7 +385,6 @@ class GitHubApkUpdateManager(private val context: Context) {
                 )
 
             val versionName = ReleaseMetadataParser.extractVersionName(tagName, releaseTitle)
-            val chosenShaUrl = checksumsTxtUrl ?: sidecarShaUrl
             val bodySha = ReleaseMetadataParser.extractSha256FromReleaseBody(releaseNotes)
 
             if (!ReleaseMetadataParser.isNewerVersionCode(remoteCode, BuildConfig.VERSION_CODE)) {
@@ -404,7 +408,8 @@ class GitHubApkUpdateManager(private val context: Context) {
                     publishedAtIso = publishedAt,
                     apkDownloadUrl = apkUrl,
                     apkSizeBytes = apkSize,
-                    sha256AssetUrl = chosenShaUrl,
+                    sha256AssetUrl = checksumsTxtUrl ?: sidecarShaUrl,
+                    sidecarSha256AssetUrl = if (checksumsTxtUrl != null) sidecarShaUrl else null,
                     expectedSha256 = bodySha
                 )
             )
@@ -449,6 +454,7 @@ class GitHubApkUpdateManager(private val context: Context) {
 
         onPhaseMessage?.invoke("Fetching SHA-256 release checksum…")
         val expectedSha = release.sha256AssetUrl?.let { fetchExpectedSha256(it) }
+            ?: release.sidecarSha256AssetUrl?.let { fetchExpectedSha256(it) }
             ?: release.expectedSha256?.trim()?.lowercase(Locale.US)
 
         if (expectedSha.isNullOrBlank() || !expectedSha.matches(Regex("^[a-f0-9]{64}$"))) {

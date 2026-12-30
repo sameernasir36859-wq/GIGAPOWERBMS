@@ -578,6 +578,8 @@ jobs:
             "Lcom/google/android/libraries/identity/googleid/GoogleIdTokenCredential;"
             "Lcom/google/firebase/auth/FirebaseAuth;"
             "Lcom/google/firebase/auth/GoogleAuthProvider;"
+            "Lcom/solarwatch/bmspro/update/GitHubApkUpdateManager;"
+            "Lcom/solarwatch/bmspro/update/AppUpdateCheckWorker;"
           )
           MISSING_CLASSES=()
           for cls in "${REQUIRED_CLASSES[@]}"; do

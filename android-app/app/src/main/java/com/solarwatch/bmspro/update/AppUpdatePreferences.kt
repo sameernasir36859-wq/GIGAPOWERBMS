@@ -45,6 +45,7 @@ class AppUpdatePreferences(context: Context) {
             .putString(KEY_CACHED_APK_URL, release.apkDownloadUrl)
             .putLong(KEY_CACHED_APK_SIZE, release.apkSizeBytes)
             .putString(KEY_CACHED_SHA_URL, release.sha256AssetUrl)
+            .putString(KEY_CACHED_SIDECAR_SHA_URL, release.sidecarSha256AssetUrl)
             .putString(KEY_CACHED_EXPECTED_SHA, release.expectedSha256)
             .apply()
     }
@@ -63,6 +64,7 @@ class AppUpdatePreferences(context: Context) {
             apkDownloadUrl = url,
             apkSizeBytes = prefs.getLong(KEY_CACHED_APK_SIZE, -1L),
             sha256AssetUrl = prefs.getString(KEY_CACHED_SHA_URL, null),
+            sidecarSha256AssetUrl = prefs.getString(KEY_CACHED_SIDECAR_SHA_URL, null),
             expectedSha256 = prefs.getString(KEY_CACHED_EXPECTED_SHA, null)
         )
     }
@@ -78,6 +80,7 @@ class AppUpdatePreferences(context: Context) {
             .remove(KEY_CACHED_APK_URL)
             .remove(KEY_CACHED_APK_SIZE)
             .remove(KEY_CACHED_SHA_URL)
+            .remove(KEY_CACHED_SIDECAR_SHA_URL)
             .remove(KEY_CACHED_EXPECTED_SHA)
             .apply()
     }
@@ -100,6 +103,7 @@ class AppUpdatePreferences(context: Context) {
         private const val KEY_CACHED_APK_URL = "cached_apk_url"
         private const val KEY_CACHED_APK_SIZE = "cached_apk_size"
         private const val KEY_CACHED_SHA_URL = "cached_sha_url"
+        private const val KEY_CACHED_SIDECAR_SHA_URL = "cached_sidecar_sha_url"
         private const val KEY_CACHED_EXPECTED_SHA = "cached_expected_sha"
     }
 }

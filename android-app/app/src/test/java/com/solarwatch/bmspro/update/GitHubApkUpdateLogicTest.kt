@@ -66,9 +66,19 @@ class GitHubApkUpdateLogicTest {
         assertEquals("1.0.10", ReleaseMetadataParser.extractVersionName("v1.0.10+12", "Release"))
 
         assertTrue(ReleaseMetadataParser.isNewerVersionCode(remoteVersionCode = 10, installedVersionCode = 9))
+        assertTrue(ReleaseMetadataParser.isNewerVersionCode(remoteVersionCode = 4, installedVersionCode = 3))
+        assertFalse(ReleaseMetadataParser.isNewerVersionCode(remoteVersionCode = 3, installedVersionCode = 3))
         assertFalse(ReleaseMetadataParser.isNewerVersionCode(remoteVersionCode = 9, installedVersionCode = 9))
         assertFalse(ReleaseMetadataParser.isNewerVersionCode(remoteVersionCode = 8, installedVersionCode = 9))
         assertFalse(ReleaseMetadataParser.isNewerVersionCode(remoteVersionCode = 0, installedVersionCode = 1))
+
+        // Exact scenario: v1.0.1 (code 3) -> v1.0.1 (code 4)
+        val releaseBodyV4 = "- **In-App Update Metadata:** `versionCode=4;versionName=1.0.1;sha256=a904c821c7e980d4c2e0830d6cd63e7db0ae40b4bd453da1b1d623ce30864f28`"
+        assertEquals(4, ReleaseMetadataParser.extractVersionCode("v1.0.1+4", releaseBodyV4))
+        assertEquals("1.0.1", ReleaseMetadataParser.extractVersionName("v1.0.1+4", "GIGAPOWERBMS v1.0.1 (Build 4)"))
+
+        // Contradictory tag vs body versionCode must be rejected.
+        assertNull(ReleaseMetadataParser.extractVersionCode("v1.0.1+5", releaseBodyV4))
     }
 
     @Test

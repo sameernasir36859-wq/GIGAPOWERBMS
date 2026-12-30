@@ -544,11 +544,19 @@ class AppUpdateCoordinator private constructor(context: Context) {
                     else ->
                         "Installation failed${if (!message.isNullOrBlank()) ": $message" else "."}"
                 }
+                val shouldDiscardApk = status == PackageInstaller.STATUS_FAILURE_INVALID ||
+                    status == PackageInstaller.STATUS_FAILURE_CONFLICT ||
+                    status == PackageInstaller.STATUS_FAILURE_INCOMPATIBLE
+                if (shouldDiscardApk) {
+                    manager.cleanupCacheDir()
+                }
                 _state.update {
                     it.copy(
                         downloadPhase = UpdateDownloadPhase.FAILED,
                         installStatus = "Installation failed",
-                        errorMessage = friendly
+                        errorMessage = friendly,
+                        verifiedApkPath = if (shouldDiscardApk) null else it.verifiedApkPath,
+                        verifiedSha256Hex = if (shouldDiscardApk) null else it.verifiedSha256Hex
                     )
                 }
             }

@@ -40,6 +40,7 @@ import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Router
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.AlertDialog
@@ -310,6 +311,22 @@ fun SolarWatchDashboardRoot(
                                     )
                                 }
                             }
+
+                            NavigationDrawerItem(
+                                label = { Text("App Updates & About", fontSize = 13.sp, maxLines = 1) },
+                                icon = {
+                                    Icon(
+                                        Icons.Rounded.SystemUpdate,
+                                        contentDescription = "App Updates & About",
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                },
+                                selected = false,
+                                onClick = {
+                                    activeTab = RemoteDashboardTab.CONFIG
+                                    scope.launch { drawerState.close() }
+                                }
+                            )
                         }
                     }
                 }
@@ -367,6 +384,9 @@ fun SolarWatchDashboardRoot(
                             .padding(innerPadding)
                     ) {
                         val scrollState = rememberScrollState()
+                        LaunchedEffect(activeTab) {
+                            scrollState.scrollTo(0)
+                        }
                         Column(
                             modifier = Modifier
                                 .fillMaxSize()
@@ -474,6 +494,15 @@ fun SolarWatchDashboardRoot(
                                 }
 
                                 RemoteDashboardTab.CONFIG -> {
+                                    UpdateCenterCard(
+                                        state = updateState,
+                                        onCheckNow = { resolvedUpdater.checkForUpdates(manual = true) },
+                                        onUpdateNow = { resolvedUpdater.startDownloadAndInstall(onRequestInstallPermission) },
+                                        onRetryInstall = { resolvedUpdater.retryInstallIfReady(onRequestInstallPermission) },
+                                        onCancelDownload = { resolvedUpdater.cancelDownload() },
+                                        onGrantInstallPermission = onRequestInstallPermission,
+                                        onToggleAutoCheck = { enabled -> resolvedUpdater.setAutoCheckEnabled(enabled) }
+                                    )
                                     RemoteConfigControlTab(
                                         snap = snap,
                                         gatewayOnline = gatewayHealth.isOnline,
@@ -492,15 +521,6 @@ fun SolarWatchDashboardRoot(
                                             clockConfig = next
                                             uiPrefs.saveClockPreferences(next)
                                         }
-                                    )
-                                    UpdateCenterCard(
-                                        state = updateState,
-                                        onCheckNow = { resolvedUpdater.checkForUpdates(manual = true) },
-                                        onUpdateNow = { resolvedUpdater.startDownloadAndInstall(onRequestInstallPermission) },
-                                        onRetryInstall = { resolvedUpdater.retryInstallIfReady(onRequestInstallPermission) },
-                                        onCancelDownload = { resolvedUpdater.cancelDownload() },
-                                        onGrantInstallPermission = onRequestInstallPermission,
-                                        onToggleAutoCheck = { enabled -> resolvedUpdater.setAutoCheckEnabled(enabled) }
                                     )
                                 }
 
@@ -897,20 +917,28 @@ private fun DashboardTabContent(
                     isDischarging = isDischarging,
                     hasProtectionFault = hasFault
                 )
+                val gaugeOffline = !gw.isOnline ||
+                    fresh.state == com.solarwatch.bmspro.ui.TelemetryFreshnessState.DISCONNECTED
+                val gaugeStale = !gaugeOffline &&
+                    fresh.state == com.solarwatch.bmspro.ui.TelemetryFreshnessState.STALE
                 PremiumSocGauge(
                     socPercent = socInt,
                     socText = socInt?.let { "$it%" } ?: "--%",
                     litSegments = socInt?.let { ((it + 5) / 10).coerceIn(0, 10) } ?: 0,
                     statusLabel = when {
+                        socInt == null -> "NO DATA"
+                        gaugeOffline -> "OFFLINE"
+                        gaugeStale -> "STALE"
                         hasFault -> "FAULT"
                         isCharging -> "CHARGING"
                         isDischarging -> "DISCHARGE"
-                        socInt != null -> "IDLE"
-                        else -> "NO DATA"
+                        else -> "IDLE"
                     },
                     hasProtectionFault = hasFault,
                     isCharging = isCharging,
-                    isDischarging = isDischarging
+                    isDischarging = isDischarging,
+                    isOffline = gaugeOffline,
+                    isStale = gaugeStale
                 )
             }
 

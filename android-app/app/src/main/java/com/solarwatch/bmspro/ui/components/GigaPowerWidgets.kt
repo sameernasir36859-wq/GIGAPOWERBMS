@@ -1,8 +1,10 @@
 package com.solarwatch.bmspro.ui.components
 
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
@@ -31,6 +33,7 @@ import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -365,35 +368,159 @@ fun PremiumSocGauge(
     statusLabel: String,
     hasProtectionFault: Boolean,
     isCharging: Boolean,
-    isDischarging: Boolean
+    isDischarging: Boolean,
+    isOffline: Boolean = false,
+    isStale: Boolean = false
 ) {
     val p = LocalGigaPowerPalette.current
-    val isLow = socPercent != null && socPercent <= 15
-    val dynamicGaugeColor = socPercent?.let { value ->
-        SocGaugeColor.argbForSoc(value.toDouble())?.let { Color(it) }
+    val hasValidSoc = socPercent != null && socPercent in 0..100
+    val clampedSoc = socPercent?.coerceIn(0, 100) ?: 0
+    val isLow = hasValidSoc && clampedSoc <= 15
+
+    // Animate strictly when real incoming SOC changes — zero continuous/infinite loops.
+    val targetSweep = if (hasValidSoc) (clampedSoc / 100f) * 270f else 0f
+    val animatedSweep by animateFloatAsState(
+        targetValue = targetSweep,
+        animationSpec = tween(durationMillis = 650, easing = FastOutSlowInEasing),
+        label = "socGaugeSweep"
+    )
+
+    val stateIsDegraded = isOffline || isStale || !hasValidSoc
+
+    // State-distinct ring & glow palette (cyan -> emerald default for modern obsidian styling).
+    val accentCyan = Color(0xFF06B6D4)
+    val accentEmerald = Color(0xFF10B981)
+    val accentMint = Color(0xFF34D399)
+    val faultRed = Color(0xFFEF4444)
+    val faultOrange = Color(0xFFF97316)
+    val staleAmber = Color(0xFFF59E0B)
+
+    val (ringStart, ringMid, ringEnd, glowColor, statusColor, effectiveLabel) = when {
+        !hasValidSoc -> GaugeVisualTheme(
+            p.textMuted.copy(alpha = 0.25f),
+            p.textMuted.copy(alpha = 0.25f),
+            p.textMuted.copy(alpha = 0.25f),
+            Color.Transparent,
+            p.textMuted,
+            if (isOffline) "OFFLINE" else "NO DATA"
+        )
+        isOffline -> GaugeVisualTheme(
+            p.textMuted.copy(alpha = 0.42f),
+            p.textMuted.copy(alpha = 0.34f),
+            p.textMuted.copy(alpha = 0.28f),
+            Color.Transparent,
+            p.textMuted,
+            "OFFLINE"
+        )
+        isStale -> GaugeVisualTheme(
+            staleAmber.copy(alpha = 0.65f),
+            staleAmber.copy(alpha = 0.50f),
+            p.textMuted.copy(alpha = 0.40f),
+            staleAmber.copy(alpha = 0.14f),
+            staleAmber,
+            "STALE"
+        )
+        hasProtectionFault || isLow -> GaugeVisualTheme(
+            faultRed,
+            faultOrange,
+            faultRed,
+            faultRed.copy(alpha = 0.28f),
+            faultRed,
+            if (hasProtectionFault) "FAULT" else "LOW SOC"
+        )
+        isCharging -> GaugeVisualTheme(
+            accentCyan,
+            accentEmerald,
+            accentMint,
+            accentEmerald.copy(alpha = 0.30f),
+            accentMint,
+            statusLabel
+        )
+        isDischarging -> GaugeVisualTheme(
+            Color(0xFF22D3EE),
+            accentCyan,
+            accentEmerald,
+            accentCyan.copy(alpha = 0.28f),
+            Color(0xFF22D3EE),
+            statusLabel
+        )
+        else -> GaugeVisualTheme(
+            Color(0xFF0891B2),
+            accentCyan,
+            accentEmerald,
+            accentCyan.copy(alpha = 0.20f),
+            accentCyan,
+            statusLabel
+        )
     }
-    val activeColor = when {
-        socPercent == null -> p.textMuted
-        hasProtectionFault || isLow -> p.danger
-        isCharging -> p.positive
-        isDischarging -> p.accent
-        else -> p.accent2
+
+    val discTop = if (p.isDark) Color(0xFF091122) else p.surface
+    val discBottom = if (p.isDark) Color(0xFF040812) else p.inset
+    val trackColor = if (p.isDark) Color(0xFF132038) else p.grid
+
+    val sweepColors = remember(ringStart, ringMid, ringEnd) {
+        listOf(ringStart, ringMid, ringEnd, ringEnd, ringStart)
     }
 
     Box(
-        modifier = Modifier.size(134.dp),
+        modifier = Modifier.size(152.dp),
         contentAlignment = Alignment.Center
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
-            val strokeW = 14f
-            val inset = 16f
+            val center = Offset(size.width / 2f, size.height / 2f)
+            val strokeW = 11.dp.toPx()
+            val inset = 15.dp.toPx()
             val arcSize = Size(size.width - inset * 2f, size.height - inset * 2f)
+            val startAngle = 135f
             val totalSweep = 270f
 
-            // Track arc
+            // Subtle dark obsidian recessed dial backdrop for depth and visual hierarchy.
+            val dialRadius = (size.minDimension / 2f) - inset - strokeW * 0.55f
+            if (dialRadius > 0f) {
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(discTop, discBottom),
+                        center = Offset(center.x, center.y - dialRadius * 0.22f),
+                        radius = dialRadius * 1.25f
+                    ),
+                    radius = dialRadius,
+                    center = center
+                )
+                drawCircle(
+                    color = p.border.copy(alpha = if (p.isDark) 0.55f else 0.70f),
+                    radius = dialRadius,
+                    center = center,
+                    style = Stroke(width = 1.dp.toPx())
+                )
+            }
+
+            // Outer hairline 10% step tick marks.
+            val tickInset = 5.dp.toPx()
+            val tickSize = Size(size.width - tickInset * 2f, size.height - tickInset * 2f)
+            val tickStroke = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round)
+            for (i in 0 until 10) {
+                val segStart = startAngle + i * (totalSweep / 10f) + 2f
+                val lit = hasValidSoc && i < litSegments
+                val tickColor = when {
+                    !lit -> p.textMuted.copy(alpha = 0.20f)
+                    stateIsDegraded -> statusColor.copy(alpha = 0.45f)
+                    else -> ringMid.copy(alpha = 0.85f)
+                }
+                drawArc(
+                    color = tickColor,
+                    startAngle = segStart,
+                    sweepAngle = (totalSweep / 10f) - 4f,
+                    useCenter = false,
+                    topLeft = Offset(tickInset, tickInset),
+                    size = tickSize,
+                    style = tickStroke
+                )
+            }
+
+            // Recessed background track arc with rounded ends.
             drawArc(
-                color = p.grid,
-                startAngle = 135f,
+                color = trackColor,
+                startAngle = startAngle,
                 sweepAngle = totalSweep,
                 useCenter = false,
                 topLeft = Offset(inset, inset),
@@ -401,62 +528,198 @@ fun PremiumSocGauge(
                 style = Stroke(width = strokeW, cap = StrokeCap.Round)
             )
 
-            // Active dynamic colour sweep based on live SOC
-            if (socPercent != null && socPercent > 0 && dynamicGaugeColor != null) {
-                val sweep = (socPercent.coerceIn(0, 100) / 100f) * totalSweep
-                drawArc(
-                    color = dynamicGaugeColor,
-                    startAngle = 135f,
-                    sweepAngle = sweep,
-                    useCenter = false,
-                    topLeft = Offset(inset, inset),
-                    size = arcSize,
-                    style = Stroke(width = strokeW, cap = StrokeCap.Round)
+            // Active gradient progress sweep with lightweight layered neon glow.
+            if (hasValidSoc && animatedSweep > 0.5f) {
+                if (glowColor != Color.Transparent) {
+                    drawArc(
+                        color = glowColor.copy(alpha = glowColor.alpha * 0.45f),
+                        startAngle = startAngle,
+                        sweepAngle = animatedSweep,
+                        useCenter = false,
+                        topLeft = Offset(inset, inset),
+                        size = arcSize,
+                        style = Stroke(width = strokeW + 10.dp.toPx(), cap = StrokeCap.Round)
+                    )
+                    drawArc(
+                        color = glowColor.copy(alpha = glowColor.alpha * 0.85f),
+                        startAngle = startAngle,
+                        sweepAngle = animatedSweep,
+                        useCenter = false,
+                        topLeft = Offset(inset, inset),
+                        size = arcSize,
+                        style = Stroke(width = strokeW + 4.dp.toPx(), cap = StrokeCap.Round)
+                    )
+                }
+
+                // Rotate sweepGradient so the cyan-to-emerald transition begins cleanly at 135 deg.
+                rotate(degrees = startAngle - 4f, pivot = center) {
+                    drawArc(
+                        brush = Brush.sweepGradient(colors = sweepColors, center = center),
+                        startAngle = 4f,
+                        sweepAngle = animatedSweep,
+                        useCenter = false,
+                        topLeft = Offset(inset, inset),
+                        size = arcSize,
+                        style = Stroke(width = strokeW, cap = StrokeCap.Round)
+                    )
+                }
+
+                // Subtle specular highlight dot at the active arc leading edge when live.
+                if (!stateIsDegraded) {
+                    val endRad = (startAngle + animatedSweep) * (PI / 180.0)
+                    val arcRadius = arcSize.width / 2f
+                    val tipX = center.x + (arcRadius * kotlin.math.cos(endRad)).toFloat()
+                    val tipY = center.y + (arcRadius * sin(endRad)).toFloat()
+                    drawCircle(
+                        color = Color.White.copy(alpha = 0.78f),
+                        radius = strokeW * 0.22f,
+                        center = Offset(tipX, tipY)
+                    )
+                }
+            }
+        }
+
+        // Balanced central hierarchy: crisp vector battery icon, large SOC%, status label.
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            SocCenterBatteryIcon(
+                fillFraction = if (hasValidSoc) (clampedSoc / 100f) else 0f,
+                accentColor = statusColor,
+                fillEndColor = ringEnd,
+                isCharging = isCharging && hasValidSoc && !isOffline && !isStale,
+                isUnavailable = !hasValidSoc || isOffline,
+                isStale = isStale && !isOffline,
+                hasFault = hasProtectionFault && hasValidSoc && !isOffline,
+                trackOutlineColor = p.textMuted.copy(alpha = 0.55f)
+            )
+            Text(
+                text = if (hasValidSoc) socText else "--%",
+                color = if (stateIsDegraded) p.textPrimary.copy(alpha = 0.70f) else p.textPrimary,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.ExtraBold,
+                fontSize = 30.sp,
+                letterSpacing = (-0.5).sp,
+                maxLines = 1
+            )
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(5.dp))
+                    .background(statusColor.copy(alpha = if (p.isDark) 0.16f else 0.12f))
+                    .padding(horizontal = 7.dp, vertical = 2.dp)
+            ) {
+                Text(
+                    text = effectiveLabel,
+                    color = statusColor,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 8.sp,
+                    letterSpacing = 0.9.sp,
+                    maxLines = 1
                 )
             }
+        }
+    }
+}
 
-            // Outer 10% step tick marks
-            val tickStroke = Stroke(width = 3f, cap = StrokeCap.Butt)
-            val tickInset = 5f
-            val tickSize = Size(size.width - tickInset * 2f, size.height - tickInset * 2f)
-            val tickLitColor = dynamicGaugeColor ?: p.textMuted.copy(alpha = 0.25f)
-            for (i in 0 until 10) {
-                val start = 135f + i * (totalSweep / 10f) + 1.5f
-                val lit = socPercent != null && i < litSegments
-                drawArc(
-                    color = if (lit) tickLitColor else p.textMuted.copy(alpha = 0.25f),
-                    startAngle = start,
-                    sweepAngle = (totalSweep / 10f) - 3f,
-                    useCenter = false,
-                    topLeft = Offset(tickInset, tickInset),
-                    size = tickSize,
-                    style = tickStroke
+private data class GaugeVisualTheme(
+    val start: Color,
+    val mid: Color,
+    val end: Color,
+    val glow: Color,
+    val status: Color,
+    val label: String
+)
+
+/**
+ * Lightweight native Canvas battery glyph displayed in the center of [PremiumSocGauge].
+ * Reflects real fill fraction and charging / fault / stale / offline states with zero extra assets.
+ */
+@Composable
+private fun SocCenterBatteryIcon(
+    fillFraction: Float,
+    accentColor: Color,
+    fillEndColor: Color,
+    isCharging: Boolean,
+    isUnavailable: Boolean,
+    isStale: Boolean,
+    hasFault: Boolean,
+    trackOutlineColor: Color
+) {
+    Canvas(modifier = Modifier.size(width = 24.dp, height = 13.dp)) {
+        val w = size.width
+        val h = size.height
+        val capW = 2.5.dp.toPx()
+        val bodyW = w - capW - 1.5.dp.toPx()
+        val strokeW = 1.3.dp.toPx()
+        val radius = CornerRadius(2.2.dp.toPx(), 2.2.dp.toPx())
+        val outlineColor = if (isUnavailable) trackOutlineColor.copy(alpha = 0.45f) else accentColor.copy(alpha = 0.9f)
+
+        // Outer battery shell
+        drawRoundRect(
+            color = outlineColor,
+            topLeft = Offset(strokeW / 2f, strokeW / 2f),
+            size = Size(bodyW - strokeW, h - strokeW),
+            cornerRadius = radius,
+            style = Stroke(width = strokeW)
+        )
+        // Positive terminal cap
+        drawRoundRect(
+            color = outlineColor,
+            topLeft = Offset(bodyW + 0.8.dp.toPx(), h * 0.28f),
+            size = Size(capW, h * 0.44f),
+            cornerRadius = CornerRadius(1.dp.toPx(), 1.dp.toPx())
+        )
+
+        // Internal real SOC fill bar (hidden when unavailable)
+        if (!isUnavailable && fillFraction > 0f) {
+            val pad = strokeW + 1.4.dp.toPx()
+            val maxFillW = (bodyW - pad * 2f).coerceAtLeast(0f)
+            val fillW = maxFillW * fillFraction.coerceIn(0f, 1f)
+            if (fillW > 0f) {
+                drawRoundRect(
+                    brush = Brush.horizontalGradient(
+                        colors = if (isStale) {
+                            listOf(accentColor.copy(alpha = 0.55f), accentColor.copy(alpha = 0.40f))
+                        } else {
+                            listOf(accentColor, fillEndColor)
+                        }
+                    ),
+                    topLeft = Offset(pad, pad),
+                    size = Size(fillW, (h - pad * 2f).coerceAtLeast(0f)),
+                    cornerRadius = CornerRadius(1.dp.toPx(), 1.dp.toPx())
                 )
             }
         }
 
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Text(
-                text = "SOC",
-                color = p.textMuted,
-                fontFamily = FontFamily.Monospace,
-                fontSize = 9.sp,
-                letterSpacing = 1.4.sp
+        // Crisp lightning bolt overlay when actively charging
+        if (isCharging) {
+            val cx = bodyW * 0.52f
+            val cy = h * 0.5f
+            val bolt = Path().apply {
+                moveTo(cx + 1.5.dp.toPx(), cy - 4.dp.toPx())
+                lineTo(cx - 2.2.dp.toPx(), cy + 0.4.dp.toPx())
+                lineTo(cx + 0.2.dp.toPx(), cy + 0.4.dp.toPx())
+                lineTo(cx - 1.5.dp.toPx(), cy + 4.dp.toPx())
+                lineTo(cx + 2.3.dp.toPx(), cy - 0.5.dp.toPx())
+                lineTo(cx - 0.1.dp.toPx(), cy - 0.5.dp.toPx())
+                close()
+            }
+            drawPath(bolt, color = Color.White.copy(alpha = 0.95f))
+        } else if (hasFault) {
+            val cx = bodyW * 0.5f
+            drawLine(
+                color = Color.White.copy(alpha = 0.92f),
+                start = Offset(cx, h * 0.27f),
+                end = Offset(cx, h * 0.58f),
+                strokeWidth = 1.4.dp.toPx(),
+                cap = StrokeCap.Round
             )
-            Text(
-                text = socText,
-                color = p.textPrimary,
-                fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.Bold,
-                fontSize = 26.sp
-            )
-            Text(
-                text = statusLabel,
-                color = activeColor,
-                fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.SemiBold,
-                fontSize = 8.sp,
-                maxLines = 1
+            drawCircle(
+                color = Color.White.copy(alpha = 0.92f),
+                radius = 0.9.dp.toPx(),
+                center = Offset(cx, h * 0.74f)
             )
         }
     }
