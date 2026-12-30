@@ -51,11 +51,26 @@ function isOfficialDownloadUrl(url) {
   }
 }
 
-function validateAndWriteManifest(manifest, outPath) {
+function validateManifest(manifest) {
+  if (!manifest || typeof manifest !== 'object') {
+    throw new Error('Manifest is not a JSON object.');
+  }
+  if (manifest.schemaVersion !== 1) {
+    throw new Error(`Invalid schemaVersion: ${manifest.schemaVersion}`);
+  }
+  if (manifest.packageName !== PACKAGE_NAME) {
+    throw new Error(`Invalid packageName: ${manifest.packageName}`);
+  }
   if (!Number.isInteger(manifest.versionCode) || manifest.versionCode <= 0) {
     throw new Error(`Invalid versionCode: ${manifest.versionCode}`);
   }
-  if (!/^[0-9a-f]{64}$/.test(manifest.sha256)) {
+  if (!String(manifest.versionName || '').trim()) {
+    throw new Error('Missing versionName.');
+  }
+  if (!String(manifest.tagName || '').trim()) {
+    throw new Error('Missing tagName.');
+  }
+  if (!/^[0-9a-f]{64}$/.test(String(manifest.sha256 || ''))) {
     throw new Error(`Invalid 64-hex APK SHA-256: ${manifest.sha256}`);
   }
   if (!isOfficialDownloadUrl(manifest.apkDownloadUrl)) {
@@ -67,6 +82,16 @@ function validateAndWriteManifest(manifest, outPath) {
   if (manifest.sidecarSha256Url && !isOfficialDownloadUrl(manifest.sidecarSha256Url)) {
     throw new Error(`Refusing untrusted sidecarSha256Url: ${manifest.sidecarSha256Url}`);
   }
+  if (normalizeHex(manifest.certSha256) !== DEFAULT_CERT_SHA256) {
+    throw new Error(`Manifest certSha256 does not match pinned release certificate.`);
+  }
+  if (normalizeHex(manifest.certSha1) !== DEFAULT_CERT_SHA1) {
+    throw new Error(`Manifest certSha1 does not match pinned release certificate.`);
+  }
+}
+
+function validateAndWriteManifest(manifest, outPath) {
+  validateManifest(manifest);
   fs.mkdirSync(path.dirname(outPath), { recursive: true });
   fs.writeFileSync(outPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
   console.log(
@@ -189,13 +214,32 @@ async function fetchLatestFromGitHub() {
 
 const outPath = path.resolve(process.cwd(), process.env.MANIFEST_OUT || 'dist/android-update-manifest.json');
 const fetchLatest = process.argv.includes('--fetch-latest');
+const validateOnly = process.argv.includes('--validate');
 
-if (fetchLatest) {
+if (validateOnly) {
+  if (!fs.existsSync(outPath)) {
+    console.error(`ERROR: Manifest missing at ${outPath}`);
+    process.exit(1);
+  }
+  const raw = fs.readFileSync(outPath, 'utf8');
+  if (/^\s*<!doctype|^\s*<html/i.test(raw)) {
+    console.error(`ERROR: Manifest at ${outPath} contains HTML instead of JSON.`);
+    process.exit(1);
+  }
+  const parsed = JSON.parse(raw);
+  validateManifest(parsed);
+  console.log(
+    `Validated ${outPath} (version=${parsed.versionName}, code=${parsed.versionCode}, sha256=${parsed.sha256})`
+  );
+} else if (fetchLatest) {
   try {
     const manifest = await fetchLatestFromGitHub();
     validateAndWriteManifest(manifest, outPath);
   } catch (err) {
-    console.warn(`WARN: Skipping android-update-manifest.json generation (${err?.message || err}).`);
+    console.warn(`WARN: Could not refresh android-update-manifest.json from GitHub API (${err?.message || err}).`);
+    if (fs.existsSync(outPath)) {
+      console.warn(`WARN: Keeping existing manifest at ${outPath}.`);
+    }
     if (process.env.STRICT_ANDROID_MANIFEST === 'true') {
       process.exit(1);
     }

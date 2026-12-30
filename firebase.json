@@ -94,6 +94,14 @@
     ],
     "rewrites": [
       {
+        "source": "/android-update-manifest.json",
+        "destination": "/android-update-manifest.json"
+      },
+      {
+        "source": "/dashboard-manifest.json",
+        "destination": "/dashboard-manifest.json"
+      },
+      {
         "source": "**",
         "destination": "/index.html"
       }
