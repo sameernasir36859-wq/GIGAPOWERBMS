@@ -74,6 +74,7 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -119,6 +120,8 @@ import com.solarwatch.bmspro.ui.components.EnergyFlowSchematicCard
 import com.solarwatch.bmspro.ui.components.FirebaseUsagePanel
 import com.solarwatch.bmspro.ui.components.FuturisticVerticalBattery
 import com.solarwatch.bmspro.ui.components.InteractiveTelemetryGraphsCard
+import com.solarwatch.bmspro.ui.components.LiveDataHealthCard
+import com.solarwatch.bmspro.ui.components.LiveDataHealthEvaluator
 import com.solarwatch.bmspro.ui.components.PremiumSocGauge
 import com.solarwatch.bmspro.ui.components.ThemeSettingsCard
 import com.solarwatch.bmspro.ui.components.UpdateAvailableBanner
@@ -1136,6 +1139,39 @@ private fun DashboardTabContent(
             }
         }
     }
+
+    // 6a. Live Data Health Monitor (event-driven, genuine gateway/BMS/Firebase state)
+    val recentTelemetryEvents = remember(snap.selectedDeviceId) {
+        mutableStateListOf<Long>()
+    }
+    LaunchedEffect(snap.selectedDeviceId, snap.packetsReceivedSession, telemetry?.updatedAtMs) {
+        val eventTs = telemetry?.updatedAtMs?.takeIf { it > 0L } ?: return@LaunchedEffect
+        if (recentTelemetryEvents.lastOrNull() != eventTs) {
+            recentTelemetryEvents.add(eventTs)
+            val cutoff = serverNowMs - LiveDataHealthEvaluator.DEFAULT_FREQUENCY_WINDOW_MS
+            recentTelemetryEvents.removeAll { it < cutoff }
+            while (recentTelemetryEvents.size > 60) {
+                recentTelemetryEvents.removeAt(0)
+            }
+        }
+    }
+    val liveHealth = remember(
+        snap,
+        serverNowMs,
+        recentTelemetryEvents.size,
+        recentTelemetryEvents.lastOrNull(),
+        gw,
+        fresh
+    ) {
+        LiveDataHealthEvaluator.evaluate(
+            snap = snap,
+            serverNowMs = serverNowMs,
+            recentTelemetryEventTimestampsMs = recentTelemetryEvents.toList(),
+            gatewayHealth = gw,
+            freshness = fresh
+        )
+    }
+    LiveDataHealthCard(assessment = liveHealth)
 
     // 6b. Battery Health & Cell Balance Monitor (genuine 8S telemetry & configured BMS thresholds)
     val healthAssessment = remember(
