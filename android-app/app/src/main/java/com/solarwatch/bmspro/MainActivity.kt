@@ -17,11 +17,14 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.ui.graphics.Color
 import androidx.core.content.ContextCompat
 import com.solarwatch.bmspro.service.RemoteFirebaseMonitorService
 import com.solarwatch.bmspro.sync.RemoteFirebaseDashboardRepository
 import com.solarwatch.bmspro.ui.SolarWatchDashboardRoot
+import com.solarwatch.bmspro.update.AppUpdateCheckWorker
+import com.solarwatch.bmspro.update.AppUpdateCoordinator
 
 /**
  * Pure Remote BMS Dashboard Client entry activity.
@@ -32,6 +35,22 @@ import com.solarwatch.bmspro.ui.SolarWatchDashboardRoot
  */
 class MainActivity : ComponentActivity() {
     private lateinit var remoteRepo: RemoteFirebaseDashboardRepository
+    private lateinit var updateCoordinator: AppUpdateCoordinator
+    private val openUpdateCenterSignal = mutableIntStateOf(0)
+
+    private val installPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        if (updateCoordinator.canRequestPackageInstalls()) {
+            updateCoordinator.retryInstallIfReady { launchInstallPermissionSettings() }
+        } else {
+            Toast.makeText(
+                this,
+                "Install permission is required to apply the verified GIGAPOWERBMS update.",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -78,6 +97,12 @@ class MainActivity : ComponentActivity() {
         remoteRepo.start()
         RemoteFirebaseMonitorService.ensureStarted(applicationContext)
 
+        updateCoordinator = AppUpdateCoordinator.getInstance(applicationContext)
+        updateCoordinator.checkForUpdates(manual = false)
+        if (intent?.getBooleanExtra(AppUpdateCheckWorker.EXTRA_OPEN_UPDATE_CENTER, false) == true) {
+            openUpdateCenterSignal.intValue += 1
+        }
+
         setContent {
             MaterialTheme(
                 colorScheme = darkColorScheme(
@@ -89,6 +114,8 @@ class MainActivity : ComponentActivity() {
             ) {
                 SolarWatchDashboardRoot(
                     remoteRepo = remoteRepo,
+                    updateCoordinator = updateCoordinator,
+                    openUpdateCenterSignal = openUpdateCenterSignal.intValue,
                     onShareDiagnosticReport = { shareDiagnosticReport(it) },
                     onCopyDiagnosticReport = { copyDiagnosticReport(it) },
                     onRequestNotificationPermission = { requestPostNotificationsExplicitly() },
@@ -97,9 +124,31 @@ class MainActivity : ComponentActivity() {
                     onPickAlarmSound = { launchAlarmSoundPicker() },
                     onOpenSoundSettings = { openSoundSettings() },
                     onRequestIgnoreBatteryOptimizations = { requestIgnoreBatteryOptimizations() },
-                    onOpenBatterySettings = { openBatterySettings() }
+                    onOpenBatterySettings = { openBatterySettings() },
+                    onRequestInstallPermission = { launchInstallPermissionSettings() }
                 )
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra(AppUpdateCheckWorker.EXTRA_OPEN_UPDATE_CENTER, false)) {
+            openUpdateCenterSignal.intValue += 1
+        }
+    }
+
+    private fun launchInstallPermissionSettings() {
+        runCatching {
+            installPermissionLauncher.launch(updateCoordinator.buildInstallPermissionIntent())
+        }.onFailure {
+            Toast.makeText(
+                this,
+                "Unable to open Install Unknown Apps settings. Enable it manually in App Settings.",
+                Toast.LENGTH_LONG
+            ).show()
+            openAppSettings()
         }
     }
 

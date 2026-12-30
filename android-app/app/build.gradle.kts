@@ -21,7 +21,9 @@ val appVersionName = (System.getenv("ANDROID_VERSION_NAME")
     ?: versionProps.getProperty("VERSION_NAME")
     ?: "1.0.0").trim()
 
-val githubRepoSlug = (System.getenv("GIGAPOWER_GITHUB_REPO") ?: "").trim()
+val githubRepoSlug = (System.getenv("GIGAPOWER_GITHUB_REPO") ?: "")
+    .trim()
+    .ifEmpty { "sameernasir36859-wq/GIGAPOWERBMS" }
 val dashboardManifestUrl = (System.getenv("GIGAPOWER_DASHBOARD_MANIFEST_URL")
     ?: "https://gen-lang-client-0588372091.web.app/dashboard-manifest.json").trim()
 
@@ -134,6 +136,9 @@ dependencies {
     implementation("androidx.room:room-runtime:2.6.1")
     implementation("androidx.room:room-ktx:2.6.1")
     ksp("androidx.room:room-compiler:2.6.1")
+
+    // WorkManager for battery-aware periodic GitHub Release update checks
+    implementation("androidx.work:work-runtime-ktx:2.9.1")
 
     testImplementation("junit:junit:4.13.2")
 }

@@ -5,6 +5,7 @@ import android.util.Log
 import com.google.firebase.FirebaseApp
 import com.solarwatch.bmspro.service.RemoteFirebaseMonitorService
 import com.solarwatch.bmspro.sync.RemoteFirebaseDashboardRepository
+import com.solarwatch.bmspro.update.AppUpdateCheckWorker
 
 /**
  * Remote BMS Dashboard application entry point.
@@ -58,6 +59,13 @@ class SolarWatchApplication : Application() {
                 "Remote dashboard initialization failed: ${err.message}",
                 err
             )
+        }
+
+        // Schedule battery-aware periodic GitHub Release update checks (non-intrusive).
+        runCatching {
+            AppUpdateCheckWorker.syncSchedule(this)
+        }.onFailure { err ->
+            Log.w("SolarWatchApp", "Update checker scheduling skipped: ${err.message}")
         }
     }
 }

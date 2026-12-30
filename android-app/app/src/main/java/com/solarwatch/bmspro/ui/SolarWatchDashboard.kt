@@ -118,6 +118,9 @@ import com.solarwatch.bmspro.ui.components.FuturisticVerticalBattery
 import com.solarwatch.bmspro.ui.components.InteractiveTelemetryGraphsCard
 import com.solarwatch.bmspro.ui.components.PremiumSocGauge
 import com.solarwatch.bmspro.ui.components.ThemeSettingsCard
+import com.solarwatch.bmspro.ui.components.UpdateAvailableBanner
+import com.solarwatch.bmspro.ui.components.UpdateCenterCard
+import com.solarwatch.bmspro.update.AppUpdateCoordinator
 import com.solarwatch.bmspro.ui.theme.ClockPreferences
 import com.solarwatch.bmspro.ui.theme.GigaPowerThemeId
 import com.solarwatch.bmspro.ui.theme.GigaPowerThemes
@@ -155,6 +158,8 @@ private val PRIMARY_BOTTOM_TABS = listOf(
 @Composable
 fun SolarWatchDashboardRoot(
     remoteRepo: RemoteFirebaseDashboardRepository,
+    updateCoordinator: AppUpdateCoordinator? = null,
+    openUpdateCenterSignal: Int = 0,
     onShareDiagnosticReport: (String) -> Unit,
     onCopyDiagnosticReport: (String) -> Unit,
     onRequestNotificationPermission: () -> Unit,
@@ -163,10 +168,15 @@ fun SolarWatchDashboardRoot(
     onPickAlarmSound: () -> Unit,
     onOpenSoundSettings: () -> Unit,
     onRequestIgnoreBatteryOptimizations: () -> Unit = {},
-    onOpenBatterySettings: () -> Unit = {}
+    onOpenBatterySettings: () -> Unit = {},
+    onRequestInstallPermission: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val resolvedUpdater = remember(context, updateCoordinator) {
+        updateCoordinator ?: AppUpdateCoordinator.getInstance(context)
+    }
+    val updateState by resolvedUpdater.state.collectAsState()
     val snap by remoteRepo.snapshot.collectAsState()
     val alarmManager = remoteRepo.alarmManager
     val alarmConfig by alarmManager.config.collectAsState()
@@ -180,7 +190,16 @@ fun SolarWatchDashboardRoot(
     var activeThemeId by remember { mutableStateOf(uiPrefs.loadThemeId()) }
     var clockConfig by remember { mutableStateOf(uiPrefs.loadClockPreferences()) }
     var graphConfig by remember { mutableStateOf(uiPrefs.loadGraphPreferences()) }
-    var activeTab by remember { mutableStateOf(RemoteDashboardTab.OVERVIEW) }
+    var activeTab by remember {
+        mutableStateOf(
+            if (openUpdateCenterSignal > 0) RemoteDashboardTab.CONFIG else RemoteDashboardTab.OVERVIEW
+        )
+    }
+    LaunchedEffect(openUpdateCenterSignal) {
+        if (openUpdateCenterSignal > 0) {
+            activeTab = RemoteDashboardTab.CONFIG
+        }
+    }
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     var nowWallMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var autoStartBoot by remember { mutableStateOf(alarmManager.isAutoStartOnBootEnabled()) }
@@ -364,6 +383,17 @@ fun SolarWatchDashboardRoot(
                                 )
                             }
 
+                            if (updateState.shouldShowBanner && activeTab != RemoteDashboardTab.CONFIG) {
+                                UpdateAvailableBanner(
+                                    state = updateState,
+                                    onUpdateNow = {
+                                        resolvedUpdater.startDownloadAndInstall(onRequestInstallPermission)
+                                    },
+                                    onOpenDetails = { activeTab = RemoteDashboardTab.CONFIG },
+                                    onDismiss = { resolvedUpdater.dismissBannerForCurrentRelease() }
+                                )
+                            }
+
                             when (activeTab) {
                                 RemoteDashboardTab.OVERVIEW -> {
                                     DashboardTabContent(
@@ -462,6 +492,15 @@ fun SolarWatchDashboardRoot(
                                             clockConfig = next
                                             uiPrefs.saveClockPreferences(next)
                                         }
+                                    )
+                                    UpdateCenterCard(
+                                        state = updateState,
+                                        onCheckNow = { resolvedUpdater.checkForUpdates(manual = true) },
+                                        onUpdateNow = { resolvedUpdater.startDownloadAndInstall(onRequestInstallPermission) },
+                                        onRetryInstall = { resolvedUpdater.retryInstallIfReady(onRequestInstallPermission) },
+                                        onCancelDownload = { resolvedUpdater.cancelDownload() },
+                                        onGrantInstallPermission = onRequestInstallPermission,
+                                        onToggleAutoCheck = { enabled -> resolvedUpdater.setAutoCheckEnabled(enabled) }
                                     )
                                 }
 

@@ -615,10 +615,15 @@ jobs:
           (
             cd release-out
             sha256sum "$(basename "${OUT_APK}")" > "$(basename "${OUT_APK}").sha256"
+            cp "$(basename "${OUT_APK}").sha256" "SHA256SUMS.txt"
             sha256sum -c "$(basename "${OUT_APK}").sha256"
+            sha256sum -c "SHA256SUMS.txt"
           )
+          APK_SHA256="$(awk '{print $1}' "release-out/SHA256SUMS.txt")"
           echo "apk_path=${OUT_APK}" >> "$GITHUB_OUTPUT"
           echo "sha_path=${OUT_APK}.sha256" >> "$GITHUB_OUTPUT"
+          echo "sums_path=release-out/SHA256SUMS.txt" >> "$GITHUB_OUTPUT"
+          echo "apk_sha256=${APK_SHA256}" >> "$GITHUB_OUTPUT"
           ls -lh release-out/
 
       - name: Package Debug Validation APK (NOT a production release) & SHA-256 checksum
@@ -682,11 +687,13 @@ jobs:
             - **Commit:** `${{ steps.commit_version.outputs.release_sha }}`
             - **Signing Verification:** Passed (`apksigner` SHA-1 and SHA-256 matched expected original release certificate)
             - **Auth Class Verification:** Passed (`dexdump` verified Google Sign-In, Credential Manager, and Firebase Auth classes in release DEX)
-            - **Verification:** Signed with the original release keystore and unit tests passed. Verify the accompanying `.sha256` file before manual sideloading.
-            - **In-App Update Metadata:** `versionCode=${{ steps.version.outputs.code }};versionName=${{ steps.version.outputs.name }}`
+            - **APK SHA-256:** `${{ steps.pkg_release.outputs.apk_sha256 }}`
+            - **Verification:** Signed with the original release keystore and unit tests passed. Verify `SHA256SUMS.txt` or `GIGAPOWERBMS.apk.sha256` before manual sideloading.
+            - **In-App Update Metadata:** `versionCode=${{ steps.version.outputs.code }};versionName=${{ steps.version.outputs.name }};sha256=${{ steps.pkg_release.outputs.apk_sha256 }}`
           files: |
             ${{ steps.pkg_release.outputs.apk_path }}
             ${{ steps.pkg_release.outputs.sha_path }}
+            ${{ steps.pkg_release.outputs.sums_path }}
 
       - name: Cleanup temporary credentials and decoded config
         if: always()

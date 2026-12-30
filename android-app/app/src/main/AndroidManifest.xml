@@ -77,6 +77,12 @@
             </intent-filter>
         </receiver>
 
+        <!-- Receives Android PackageInstaller session callbacks for verified GitHub Release updates -->
+        <receiver
+            android:name=".update.AppUpdateInstallReceiver"
+            android:enabled="true"
+            android:exported="false" />
+
         <!-- Scoped FileProvider strictly for verified GitHub Release APK upgrades -->
         <provider
             android:name="androidx.core.content.FileProvider"
