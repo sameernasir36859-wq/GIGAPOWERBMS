@@ -2,6 +2,7 @@ package com.solarwatch.bmspro.update
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
@@ -447,8 +448,12 @@ class GitHubApkUpdateManager(private val context: Context) {
         val canonicalBase = updatesDir.canonicalPath + File.separator
         val safeFileName = ReleaseMetadataParser.sanitizeApkFileName(release.versionName, release.versionCode)
         val partFile = File(updatesDir, "$safeFileName.part")
+        val verifyFile = File(updatesDir, "${safeFileName.removeSuffix(".apk")}.verify.apk")
         val targetFile = File(updatesDir, safeFileName)
-        if (!partFile.canonicalPath.startsWith(canonicalBase) || !targetFile.canonicalPath.startsWith(canonicalBase)) {
+        if (!partFile.canonicalPath.startsWith(canonicalBase) ||
+            !verifyFile.canonicalPath.startsWith(canonicalBase) ||
+            !targetFile.canonicalPath.startsWith(canonicalBase)
+        ) {
             return@withContext UpdateDownloadResult.Failed("Invalid APK cache destination.")
         }
 
@@ -474,6 +479,7 @@ class GitHubApkUpdateManager(private val context: Context) {
         var conn: HttpURLConnection? = null
         try {
             if (partFile.exists()) partFile.delete()
+            if (verifyFile.exists()) verifyFile.delete()
             if (targetFile.exists()) targetFile.delete()
 
             onPhaseMessage?.invoke("Downloading ${ReleaseMetadataParser.OFFICIAL_APK_FILENAME}…")
@@ -548,18 +554,27 @@ class GitHubApkUpdateManager(private val context: Context) {
                 )
             }
 
+            // Rename from .part to a genuine .apk extension before invoking PackageManager, because
+            // some Android 10-15 PackageParser implementations fail to extract signing certificates
+            // from files without an .apk suffix.
+            if (verifyFile.exists()) verifyFile.delete()
+            if (!partFile.renameTo(verifyFile)) {
+                partFile.copyTo(verifyFile, overwrite = true)
+                partFile.delete()
+            }
+
             val identityFailure = verifyApkIdentityVersionAndSignature(
-                apkFile = partFile,
+                apkFile = verifyFile,
                 expectedVersionCode = release.versionCode
             )
             if (identityFailure != null) {
-                partFile.delete()
+                verifyFile.delete()
                 return@withContext UpdateDownloadResult.Failed(identityFailure)
             }
 
-            if (!partFile.renameTo(targetFile)) {
-                partFile.copyTo(targetFile, overwrite = true)
-                partFile.delete()
+            if (!verifyFile.renameTo(targetFile)) {
+                verifyFile.copyTo(targetFile, overwrite = true)
+                verifyFile.delete()
             }
 
             UpdateDownloadResult.VerifiedReadyToInstall(
@@ -571,10 +586,12 @@ class GitHubApkUpdateManager(private val context: Context) {
             )
         } catch (ce: CancellationException) {
             partFile.delete()
+            verifyFile.delete()
             targetFile.delete()
             throw ce
         } catch (t: Throwable) {
             partFile.delete()
+            verifyFile.delete()
             targetFile.delete()
             UpdateDownloadResult.Failed(ReleaseMetadataParser.mapNetworkError(t, "downloading update"))
         } finally {
@@ -600,25 +617,20 @@ class GitHubApkUpdateManager(private val context: Context) {
         apkFile: File,
         expectedVersionCode: Int
     ): String? {
+        if (!apkFile.exists() || !apkFile.canRead()) {
+            return "Unable to read downloaded APK for verification."
+        }
         val pm = context.packageManager
-        val archiveFlags = PackageManager.GET_SIGNING_CERTIFICATES
-        val archiveInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            pm.getPackageArchiveInfo(apkFile.absolutePath, PackageManager.PackageInfoFlags.of(archiveFlags.toLong()))
-        } else {
-            @Suppress("DEPRECATION")
-            pm.getPackageArchiveInfo(apkFile.absolutePath, archiveFlags)
-        } ?: return "Downloaded file is not a valid Android APK package."
+        val archiveInfo = queryArchivePackageInfo(pm, apkFile.absolutePath, PackageManager.GET_SIGNING_CERTIFICATES)
+            ?: queryArchivePackageInfo(pm, apkFile.absolutePath, 0)
+            ?: return "Downloaded file is not a valid Android APK package."
 
         if (archiveInfo.packageName != context.packageName) {
             return "Incorrect package identity: expected ${context.packageName}, got ${archiveInfo.packageName}."
         }
 
-        val installedInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            pm.getPackageInfo(context.packageName, PackageManager.PackageInfoFlags.of(archiveFlags.toLong()))
-        } else {
-            @Suppress("DEPRECATION")
-            pm.getPackageInfo(context.packageName, archiveFlags)
-        }
+        val installedInfo = queryInstalledPackageInfo(pm, context.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
+            ?: return "Unable to inspect installed application metadata."
 
         val installedVersionCode = installedInfo.longVersionCode
         val archiveVersionCode = archiveInfo.longVersionCode
@@ -629,26 +641,114 @@ class GitHubApkUpdateManager(private val context: Context) {
             return "APK versionCode mismatch: release metadata specified $expectedVersionCode, APK contains $archiveVersionCode."
         }
 
-        val installedCertHashes = installedInfo.signingInfo?.apkContentsSigners
-            ?.map { sha256Hex(it.toByteArray()) }
-            ?.toSet()
-            .orEmpty()
-        val archiveCertHashes = archiveInfo.signingInfo?.apkContentsSigners
-            ?.map { sha256Hex(it.toByteArray()) }
-            ?.toSet()
-            .orEmpty()
+        val installedCertDigests = resolveInstalledCertDigests(pm, installedInfo)
+        val archiveCertDigests = resolveArchiveCertDigests(pm, archiveInfo, apkFile)
 
-        if (installedCertHashes.isEmpty() || archiveCertHashes.isEmpty()) {
-            return "Unable to verify APK signing certificate."
-        }
-        if (installedCertHashes.intersect(archiveCertHashes).isEmpty()) {
-            return "Incompatible signing certificate: refusing APK to protect your Firebase session and local data."
-        }
-        return null
+        return SigningCertificateVerifier.verifySignerDigests(
+            installedDigests = installedCertDigests,
+            archiveDigests = archiveCertDigests
+        )
     }
 
-    private fun sha256Hex(bytes: ByteArray): String {
-        return MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+    private fun resolveInstalledCertDigests(
+        pm: PackageManager,
+        primaryInfo: PackageInfo
+    ): Set<CertificateDigest> {
+        val fromPrimary = extractCertDigestsFromPackageInfo(primaryInfo)
+        if (fromPrimary.isNotEmpty()) return fromPrimary
+
+        // Separate legacy GET_SIGNATURES query (avoids OEM flag-combination bugs).
+        @Suppress("DEPRECATION")
+        val legacyInfo = queryInstalledPackageInfo(pm, context.packageName, PackageManager.GET_SIGNATURES)
+        val fromLegacy = legacyInfo?.let { extractCertDigestsFromPackageInfo(it) }.orEmpty()
+        if (fromLegacy.isNotEmpty()) return fromLegacy
+
+        // Final cryptographic fallback against the installed base APK itself.
+        val sourceApk = context.applicationInfo?.sourceDir?.takeIf { it.isNotBlank() }?.let { File(it) }
+        return sourceApk?.let {
+            SigningCertificateVerifier.extractVerifiedSignerCertsFromApk(it, Build.VERSION.SDK_INT)
+                .map { der -> SigningCertificateVerifier.digestCertificateDer(der) }
+                .toSet()
+        }.orEmpty()
+    }
+
+    private fun resolveArchiveCertDigests(
+        pm: PackageManager,
+        primaryInfo: PackageInfo,
+        apkFile: File
+    ): Set<CertificateDigest> {
+        val fromPrimary = extractCertDigestsFromPackageInfo(primaryInfo)
+        if (fromPrimary.isNotEmpty()) return fromPrimary
+
+        // Separate legacy GET_SIGNATURES query for Android 10-15 ROMs where getPackageArchiveInfo
+        // leaves signingInfo null when queried only with GET_SIGNING_CERTIFICATES.
+        @Suppress("DEPRECATION")
+        val legacyInfo = queryArchivePackageInfo(pm, apkFile.absolutePath, PackageManager.GET_SIGNATURES)
+        val fromLegacy = legacyInfo?.let { extractCertDigestsFromPackageInfo(it) }.orEmpty()
+        if (fromLegacy.isNotEmpty()) return fromLegacy
+
+        // Cryptographically verify APK Signature Scheme v3/v2 block directly (no unverified trust).
+        return SigningCertificateVerifier.extractVerifiedSignerCertsFromApk(apkFile, Build.VERSION.SDK_INT)
+            .map { der -> SigningCertificateVerifier.digestCertificateDer(der) }
+            .toSet()
+    }
+
+    private fun extractCertDigestsFromPackageInfo(info: PackageInfo): Set<CertificateDigest> {
+        val signingInfo = info.signingInfo
+        if (signingInfo != null) {
+            val signers = if (signingInfo.hasMultipleSigners()) {
+                signingInfo.apkContentsSigners
+            } else {
+                val active = signingInfo.apkContentsSigners
+                if (!active.isNullOrEmpty()) {
+                    active
+                } else {
+                    // Use the latest (active) entry from the certificate history if apkContentsSigners is empty.
+                    signingInfo.signingCertificateHistory?.lastOrNull()?.let { arrayOf(it) }
+                }
+            }
+            val digests = signers
+                ?.mapNotNull { sig -> runCatching { SigningCertificateVerifier.digestCertificateDer(sig.toByteArray()) }.getOrNull() }
+                ?.toSet()
+                .orEmpty()
+            if (digests.isNotEmpty()) return digests
+        }
+
+        @Suppress("DEPRECATION")
+        return info.signatures
+            ?.mapNotNull { sig -> runCatching { SigningCertificateVerifier.digestCertificateDer(sig.toByteArray()) }.getOrNull() }
+            ?.toSet()
+            .orEmpty()
+    }
+
+    private fun queryArchivePackageInfo(
+        pm: PackageManager,
+        apkPath: String,
+        flags: Int
+    ): PackageInfo? {
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageArchiveInfo(apkPath, PackageManager.PackageInfoFlags.of(flags.toLong()))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getPackageArchiveInfo(apkPath, flags)
+            }
+        }.getOrNull()
+    }
+
+    private fun queryInstalledPackageInfo(
+        pm: PackageManager,
+        packageName: String,
+        flags: Int
+    ): PackageInfo? {
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(flags.toLong()))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getPackageInfo(packageName, flags)
+            }
+        }.getOrNull()
     }
 
     fun cleanupCacheDir(keepFileName: String? = null) {
