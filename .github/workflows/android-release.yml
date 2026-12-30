@@ -36,6 +36,9 @@ jobs:
 
     env:
       EXPECTED_PACKAGE_NAME: com.solarwatch.bmspro
+      EXPECTED_FIREBASE_PROJECT_ID: gen-lang-client-0588372091
+      EXPECTED_ORIGINAL_CERT_SHA1: 31:25:7D:8E:D3:89:EB:A8:09:EE:6C:DC:A9:9F:4C:DC:18:D0:63:D8
+      EXPECTED_ORIGINAL_CERT_SHA256: A9:04:C8:21:C7:E9:80:D4:C2:E0:83:0D:6C:D6:3E:7D:B0:AE:40:B4:BD:45:3D:A1:B1:D6:23:CE:30:86:4F:28
       GOOGLE_SERVICES_FILE: android-app/app/google-services.json
       KEYSTORE_FILE: ${{ github.workspace }}/gigapowerbms-release.jks
 
@@ -57,6 +60,7 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_EXPECTED_CERT_SHA1: ${{ secrets.ANDROID_EXPECTED_CERT_SHA1 }}
           ANDROID_EXPECTED_CERT_SHA256: ${{ secrets.ANDROID_EXPECTED_CERT_SHA256 }}
           GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
         run: |
@@ -75,11 +79,30 @@ jobs:
             HAS_SIGNING_SECRETS=false
           fi
 
+          NORM_ORIGINAL_SHA1="$(printf '%s' "${EXPECTED_ORIGINAL_CERT_SHA1}" | tr -d '[:space:]:' | tr '[:upper:]' '[:lower:]')"
+          NORM_ORIGINAL_SHA256="$(printf '%s' "${EXPECTED_ORIGINAL_CERT_SHA256}" | tr -d '[:space:]:' | tr '[:upper:]' '[:lower:]')"
+
+          if [ -n "${ANDROID_EXPECTED_CERT_SHA1}" ]; then
+            NORM_CERT_SHA1="$(printf '%s' "${ANDROID_EXPECTED_CERT_SHA1}" | tr -d '[:space:]:' | tr '[:upper:]' '[:lower:]')"
+            if ! printf '%s' "${NORM_CERT_SHA1}" | grep -Eq '^[0-9a-f]{40}$'; then
+              echo "::error::ANDROID_EXPECTED_CERT_SHA1 must be a valid 40-character hex SHA-1 fingerprint."
+              exit 1
+            fi
+            if [ "${NORM_CERT_SHA1}" != "${NORM_ORIGINAL_SHA1}" ]; then
+              echo "::error::ANDROID_EXPECTED_CERT_SHA1 does not match the required original signing certificate (${EXPECTED_ORIGINAL_CERT_SHA1})."
+              exit 1
+            fi
+          fi
+
           HAS_EXPECTED_CERT=false
           if [ -n "${ANDROID_EXPECTED_CERT_SHA256}" ]; then
             NORM_CERT="$(printf '%s' "${ANDROID_EXPECTED_CERT_SHA256}" | tr -d '[:space:]:' | tr '[:upper:]' '[:lower:]')"
             if ! printf '%s' "${NORM_CERT}" | grep -Eq '^[0-9a-f]{64}$'; then
               echo "::error::ANDROID_EXPECTED_CERT_SHA256 must be a valid 64-character hex SHA-256 fingerprint."
+              exit 1
+            fi
+            if [ "${NORM_CERT}" != "${NORM_ORIGINAL_SHA256}" ]; then
+              echo "::error::ANDROID_EXPECTED_CERT_SHA256 does not match the required original signing certificate (${EXPECTED_ORIGINAL_CERT_SHA256}). Refusing to build or publish with an incompatible certificate."
               exit 1
             fi
             HAS_EXPECTED_CERT=true
@@ -133,7 +156,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ -n "${GOOGLE_SERVICES_JSON_BASE64}" ]; then
-            if ! printf '%s' "${GOOGLE_SERVICES_JSON_BASE64}" | base64 --decode > "${GOOGLE_SERVICES_FILE}"; then
+            if ! printf '%s' "${GOOGLE_SERVICES_JSON_BASE64}" | tr -d '[:space:]' | base64 --decode > "${GOOGLE_SERVICES_FILE}"; then
               rm -f "${GOOGLE_SERVICES_FILE}"
               echo "::error::Failed to base64-decode GOOGLE_SERVICES_JSON_BASE64."
               exit 1
@@ -148,7 +171,76 @@ jobs:
               echo "::error::Decoded google-services.json contains template placeholders. Provide the genuine Firebase Console file."
               exit 1
             fi
-            echo "Genuine google-services.json decoded into ${GOOGLE_SERVICES_FILE} (contents never logged)."
+            python3 - "${GOOGLE_SERVICES_FILE}" "${EXPECTED_FIREBASE_PROJECT_ID}" "${EXPECTED_PACKAGE_NAME}" "${EXPECTED_ORIGINAL_CERT_SHA1}" <<'PYEOF'
+          import json
+          import sys
+
+          path, expected_project, expected_pkg, expected_sha1_raw = sys.argv[1:5]
+          expected_sha1 = expected_sha1_raw.replace(":", "").replace(" ", "").lower()
+
+          try:
+              with open(path, "r", encoding="utf-8") as f:
+                  data = json.load(f)
+          except Exception as exc:
+              print(f"::error::Decoded google-services.json is not valid JSON ({type(exc).__name__}).")
+              sys.exit(1)
+
+          if not isinstance(data, dict):
+              print("::error::Decoded google-services.json root must be a JSON object.")
+              sys.exit(1)
+
+          project_id = (data.get("project_info") or {}).get("project_id")
+          if project_id != expected_project:
+              print(f"::error::google-services.json project_id mismatch: expected '{expected_project}', got '{project_id}'.")
+              sys.exit(1)
+
+          clients = data.get("client") or []
+          matched_client = None
+          for client in clients:
+              info = client.get("client_info") or {}
+              android_info = info.get("android_client_info") or {}
+              if android_info.get("package_name") == expected_pkg:
+                  matched_client = client
+                  break
+
+          if not matched_client:
+              print(f"::error::google-services.json does not contain an Android client entry for package '{expected_pkg}'.")
+              sys.exit(1)
+
+          mobilesdk_id = ((matched_client.get("client_info") or {}).get("mobilesdk_app_id") or "").strip()
+          if not mobilesdk_id or "REPLACE_WITH_" in mobilesdk_id or "YOUR_" in mobilesdk_id:
+              print("::error::google-services.json is missing a valid mobilesdk_app_id for the Android client.")
+              sys.exit(1)
+
+          api_keys = matched_client.get("api_key") or []
+          if not any(((k.get("current_key") or "").strip()) for k in api_keys if isinstance(k, dict)):
+              print("::error::google-services.json is missing an api_key entry for the Android client.")
+              sys.exit(1)
+
+          oauth_clients = matched_client.get("oauth_client") or []
+          has_matching_android_oauth = False
+          has_web_oauth = False
+          for oc in oauth_clients:
+              if not isinstance(oc, dict):
+                  continue
+              ctype = oc.get("client_type")
+              if ctype == 3 and (oc.get("client_id") or "").endswith(".apps.googleusercontent.com"):
+                  has_web_oauth = True
+              if ctype == 1:
+                  ai = oc.get("android_info") or {}
+                  cert_hash = (ai.get("certificate_hash") or "").replace(":", "").replace(" ", "").lower()
+                  if ai.get("package_name") == expected_pkg and cert_hash == expected_sha1:
+                      has_matching_android_oauth = True
+
+          if not has_web_oauth:
+              print("::warning::google-services.json does not contain a Web OAuth client (client_type=3). Verify Google Sign-In is enabled in Firebase Console.")
+          if has_matching_android_oauth:
+              print("google-services.json contains matching Android OAuth client (client_type=1) for expected SHA-1.")
+          else:
+              print("::warning::google-services.json does not list an Android OAuth client (client_type=1) with the expected original SHA-1. Register the SHA-1 & SHA-256 in Firebase Console and re-download google-services.json if Google Sign-In fails.")
+
+          print(f"Validated google-services.json structure for project '{expected_project}' and package '{expected_pkg}' (values never logged).")
+          PYEOF
           elif [ "${IS_RELEASE}" = "true" ]; then
             echo "::error::GOOGLE_SERVICES_JSON_BASE64 is required for release builds."
             exit 1
@@ -162,7 +254,7 @@ jobs:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
           set -euo pipefail
-          if ! printf '%s' "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${KEYSTORE_FILE}"; then
+          if ! printf '%s' "${ANDROID_KEYSTORE_BASE64}" | tr -d '[:space:]' | base64 --decode > "${KEYSTORE_FILE}"; then
             rm -f "${KEYSTORE_FILE}"
             echo "::error::Failed to base64-decode ANDROID_KEYSTORE_BASE64."
             exit 1
@@ -330,10 +422,11 @@ jobs:
           GIGAPOWER_GITHUB_REPO: ${{ github.repository }}
         run: ./gradlew assembleRelease --stacktrace
 
-      - name: Verify signed Release APK package identity, version, and signing certificate SHA-256
+      - name: Verify signed Release APK identity, SHA-1/SHA-256 certificates, and auth classes
         id: verify_apk
         if: steps.signing.outputs.signed == 'true'
         env:
+          EXPECTED_CERT_SHA1: ${{ secrets.ANDROID_EXPECTED_CERT_SHA1 }}
           EXPECTED_CERT_SHA256: ${{ secrets.ANDROID_EXPECTED_CERT_SHA256 }}
           EXPECTED_VERSION_CODE: ${{ steps.version.outputs.code }}
           EXPECTED_VERSION_NAME: ${{ steps.version.outputs.name }}
@@ -342,7 +435,7 @@ jobs:
           SRC_APK="android-app/app/build/outputs/apk/release/app-release.apk"
 
           if [ ! -f "${SRC_APK}" ]; then
-            echo "::error::Expected release APK not found at ${SRC_APK}."
+            echo "::error::Expected signed release APK not found at ${SRC_APK}."
             exit 1
           fi
 
@@ -355,11 +448,17 @@ jobs:
 
           AAPT2="${BT_DIR}/aapt2"
           APKSIGNER="${BT_DIR}/apksigner"
+          DEXDUMP="${BT_DIR}/dexdump"
 
           if [ ! -x "${AAPT2}" ] || [ ! -x "${APKSIGNER}" ]; then
             echo "::error::Required Android SDK verification tools (aapt2/apksigner) not found in ${BT_DIR}."
             exit 1
           fi
+
+          APK_BYTES="$(wc -c < "${SRC_APK}" | tr -d '[:space:]')"
+          DEX_FILES="$(python3 -c 'import sys, zipfile; z=zipfile.ZipFile(sys.argv[1]); print("\n".join(sorted(n for n in z.namelist() if n.startswith("classes") and n.endswith(".dex"))))' "${SRC_APK}")"
+          DEX_COUNT="$(printf '%s\n' "${DEX_FILES}" | grep -c '\.dex$' || true)"
+          echo "Release APK size: ${APK_BYTES} bytes, DEX files: ${DEX_COUNT}"
 
           BADGING="$("${AAPT2}" dump badging "${SRC_APK}")"
           PKG_LINE="$(printf '%s\n' "${BADGING}" | grep -m1 '^package: ' || true)"
@@ -392,28 +491,118 @@ jobs:
             exit 1
           fi
 
+          # Verifies v1/v2/v3 APK signature integrity and prints signer certificate digests (public fingerprints only).
           CERT_OUTPUT="$("${APKSIGNER}" verify --print-certs "${SRC_APK}")"
+          ACTUAL_CERT_SHA1="$(printf '%s\n' "${CERT_OUTPUT}" \
+            | { grep -im1 'certificate SHA-1 digest:' || true; } \
+            | sed 's/.*digest:[[:space:]]*//' \
+            | tr -d '[:space:]:' \
+            | tr '[:upper:]' '[:lower:]')"
           ACTUAL_CERT_SHA256="$(printf '%s\n' "${CERT_OUTPUT}" \
-            | grep -im1 'certificate SHA-256 digest:' \
+            | { grep -im1 'certificate SHA-256 digest:' || true; } \
             | sed 's/.*digest:[[:space:]]*//' \
             | tr -d '[:space:]:' \
             | tr '[:upper:]' '[:lower:]')"
 
+          if [ -z "${ACTUAL_CERT_SHA1}" ] || ! printf '%s' "${ACTUAL_CERT_SHA1}" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "::error::Unable to extract a valid signing certificate SHA-1 from built APK."
+            exit 1
+          fi
+
+          if [ -z "${ACTUAL_CERT_SHA256}" ] || ! printf '%s' "${ACTUAL_CERT_SHA256}" | grep -Eq '^[0-9a-f]{64}$'; then
+            echo "::error::Unable to extract a valid signing certificate SHA-256 from built APK."
+            exit 1
+          fi
+
+          format_fp() {
+            printf '%s' "$1" | tr '[:lower:]' '[:upper:]' | sed 's/\(..\)/\1:/g; s/:$//'
+          }
+
+          ACTUAL_SHA1_FMT="$(format_fp "${ACTUAL_CERT_SHA1}")"
+          ACTUAL_SHA256_FMT="$(format_fp "${ACTUAL_CERT_SHA256}")"
+          NORM_ORIGINAL_SHA1="$(printf '%s' "${EXPECTED_ORIGINAL_CERT_SHA1}" | tr -d '[:space:]:' | tr '[:upper:]' '[:lower:]')"
+          NORM_ORIGINAL_SHA256="$(printf '%s' "${EXPECTED_ORIGINAL_CERT_SHA256}" | tr -d '[:space:]:' | tr '[:upper:]' '[:lower:]')"
           NORM_EXPECTED_SHA256="$(printf '%s' "${EXPECTED_CERT_SHA256}" | tr -d '[:space:]:' | tr '[:upper:]' '[:lower:]')"
 
-          if [ -z "${ACTUAL_CERT_SHA256}" ]; then
-            echo "::error::Unable to extract signing certificate SHA-256 from built APK."
+          echo "APK signing certificate SHA-1:   ${ACTUAL_SHA1_FMT}"
+          echo "APK signing certificate SHA-256: ${ACTUAL_SHA256_FMT}"
+
+          if [ "${ACTUAL_CERT_SHA1}" != "${NORM_ORIGINAL_SHA1}" ]; then
+            echo "::error::APK signing certificate SHA-1 mismatch! Expected '${EXPECTED_ORIGINAL_CERT_SHA1}', got '${ACTUAL_SHA1_FMT}'. Refusing to upload or publish an incompatible APK."
             exit 1
           fi
 
-          if [ "${ACTUAL_CERT_SHA256}" != "${NORM_EXPECTED_SHA256}" ]; then
-            echo "::error::APK signing certificate SHA-256 mismatch! Refusing to upload or publish an incompatible APK."
+          if [ -n "${EXPECTED_CERT_SHA1}" ]; then
+            NORM_SECRET_SHA1="$(printf '%s' "${EXPECTED_CERT_SHA1}" | tr -d '[:space:]:' | tr '[:upper:]' '[:lower:]')"
+            if [ "${ACTUAL_CERT_SHA1}" != "${NORM_SECRET_SHA1}" ]; then
+              echo "::error::APK signing certificate SHA-1 does not match ANDROID_EXPECTED_CERT_SHA1 secret."
+              exit 1
+            fi
+          fi
+
+          if [ "${ACTUAL_CERT_SHA256}" != "${NORM_ORIGINAL_SHA256}" ] || [ "${ACTUAL_CERT_SHA256}" != "${NORM_EXPECTED_SHA256}" ]; then
+            echo "::error::APK signing certificate SHA-256 mismatch! Expected '${EXPECTED_ORIGINAL_CERT_SHA256}', got '${ACTUAL_SHA256_FMT}'. Refusing to upload or publish an incompatible APK."
             exit 1
           fi
 
+          # Verify required Google Sign-In, Credential Manager, and Firebase Auth classes survived R8/ProGuard.
+          if [ ! -x "${DEXDUMP}" ]; then
+            echo "::error::dexdump not found at ${DEXDUMP}; cannot verify packaged authentication classes."
+            exit 1
+          fi
+
+          TMP_DEX_DIR="$(mktemp -d)"
+          trap 'rm -rf "${TMP_DEX_DIR}"' EXIT
+          python3 - "${SRC_APK}" "${TMP_DEX_DIR}" <<'PYEOF'
+          import os, sys, zipfile
+          apk_path, out_dir = sys.argv[1], sys.argv[2]
+          with zipfile.ZipFile(apk_path, "r") as z:
+              for name in z.namelist():
+                  if name.startswith("classes") and name.endswith(".dex"):
+                      target = os.path.join(out_dir, os.path.basename(name))
+                      with z.open(name) as src, open(target, "wb") as dst:
+                          dst.write(src.read())
+          PYEOF
+
+          CLASS_LIST_FILE="${TMP_DEX_DIR}/classes.txt"
+          : > "${CLASS_LIST_FILE}"
+          for dex in "${TMP_DEX_DIR}"/classes*.dex; do
+            "${DEXDUMP}" -h "${dex}" | grep 'Class descriptor' >> "${CLASS_LIST_FILE}" || true
+          done
+
+          REQUIRED_CLASSES=(
+            "Lcom/solarwatch/bmspro/sync/GoogleSignInHelper;"
+            "Landroidx/credentials/CredentialManager;"
+            "Lcom/google/android/libraries/identity/googleid/GetSignInWithGoogleOption;"
+            "Lcom/google/android/libraries/identity/googleid/GetGoogleIdOption;"
+            "Lcom/google/android/libraries/identity/googleid/GoogleIdTokenCredential;"
+            "Lcom/google/firebase/auth/FirebaseAuth;"
+            "Lcom/google/firebase/auth/GoogleAuthProvider;"
+          )
+          MISSING_CLASSES=()
+          for cls in "${REQUIRED_CLASSES[@]}"; do
+            if ! grep -Fq "'${cls}'" "${CLASS_LIST_FILE}"; then
+              MISSING_CLASSES+=("${cls}")
+            fi
+          done
+
+          if [ "${#MISSING_CLASSES[@]}" -gt 0 ]; then
+            echo "::error::Required authentication class(es) missing from compiled release APK (check R8/ProGuard rules): ${MISSING_CLASSES[*]}"
+            exit 1
+          fi
+
+          if ! grep -Fq "Landroidx/credentials/playservices/" "${CLASS_LIST_FILE}"; then
+            echo "::error::Play Services Credential Manager provider classes (androidx.credentials.playservices.*) missing from compiled release APK."
+            exit 1
+          fi
+
+          rm -rf "${TMP_DEX_DIR}"
+          trap - EXIT
+
+          echo "cert_sha1=${ACTUAL_CERT_SHA1}" >> "$GITHUB_OUTPUT"
           echo "cert_sha256=${ACTUAL_CERT_SHA256}" >> "$GITHUB_OUTPUT"
           echo "verified=true" >> "$GITHUB_OUTPUT"
-          echo "Verified release APK package identity, version metadata, and original signing certificate SHA-256."
+          echo "Verified release APK identity, SHA-1 & SHA-256 original signing fingerprints, and packaged Google Sign-In/Firebase Auth classes."
 
       - name: Package verified Release APK & SHA-256 checksum
         id: pkg_release
@@ -421,11 +610,13 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p release-out
-          VNAME="${{ steps.version.outputs.name }}"
-          VCODE="${{ steps.version.outputs.code }}"
           OUT_APK="release-out/GIGAPOWERBMS.apk"
           cp "android-app/app/build/outputs/apk/release/app-release.apk" "${OUT_APK}"
-          (cd release-out && sha256sum "$(basename "${OUT_APK}")" > "$(basename "${OUT_APK}").sha256")
+          (
+            cd release-out
+            sha256sum "$(basename "${OUT_APK}")" > "$(basename "${OUT_APK}").sha256"
+            sha256sum -c "$(basename "${OUT_APK}").sha256"
+          )
           echo "apk_path=${OUT_APK}" >> "$GITHUB_OUTPUT"
           echo "sha_path=${OUT_APK}.sha256" >> "$GITHUB_OUTPUT"
           ls -lh release-out/
@@ -489,7 +680,8 @@ jobs:
             - **Version Code:** `${{ steps.version.outputs.code }}`
             - **Release Date:** `${{ steps.version.outputs.date }}`
             - **Commit:** `${{ steps.commit_version.outputs.release_sha }}`
-            - **Signing Verification:** Passed (`apksigner` SHA-256 matched expected original release certificate)
+            - **Signing Verification:** Passed (`apksigner` SHA-1 and SHA-256 matched expected original release certificate)
+            - **Auth Class Verification:** Passed (`dexdump` verified Google Sign-In, Credential Manager, and Firebase Auth classes in release DEX)
             - **Verification:** Signed with the original release keystore and unit tests passed. Verify the accompanying `.sha256` file before manual sideloading.
             - **In-App Update Metadata:** `versionCode=${{ steps.version.outputs.code }};versionName=${{ steps.version.outputs.name }}`
           files: |
