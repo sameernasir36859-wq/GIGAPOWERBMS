@@ -108,17 +108,74 @@ jobs:
             echo "::warning::FIREBASE_SERVICE_ACCOUNT secret not configured yet. Build validated and artifact uploaded; Firebase Hosting deployment skipped."
           fi
 
+      - name: Verify Node.js 22 runtime for Firebase CLI
+        if: steps.fb_check.outputs.configured == 'true' && (github.event_name == 'push' || inputs.deploy_hosting == true)
+        run: |
+          set -euo pipefail
+          NODE_BIN="$(command -v node)"
+          NPX_BIN="$(command -v npx)"
+          NODE_VER="$(node --version)"
+          NPX_VER="$(npx --version)"
+          echo "node path: ${NODE_BIN} (${NODE_VER})"
+          echo "npx path:  ${NPX_BIN} (${NPX_VER})"
+          NODE_MAJOR="$(printf '%s' "${NODE_VER}" | sed -E 's/^v([0-9]+).*/\1/')"
+          if ! printf '%s' "${NODE_MAJOR}" | grep -Eq '^[0-9]+$' || [ "${NODE_MAJOR}" -lt 22 ]; then
+            echo "::error::Firebase CLI v16.0.1 requires Node.js >=22, found ${NODE_VER} at ${NODE_BIN}."
+            exit 1
+          fi
+          case "${NODE_BIN}:${NPX_BIN}" in
+            *"/node/20."*)
+              echo "::error::Resolved node/npx points to Node.js 20 (${NODE_BIN}, ${NPX_BIN})."
+              exit 1
+              ;;
+          esac
+
       - name: Deploy to Firebase Hosting (gen-lang-client-0588372091)
         if: steps.fb_check.outputs.configured == 'true' && (github.event_name == 'push' || inputs.deploy_hosting == true)
-        uses: FirebaseExtended/action-hosting-deploy@v0
-        with:
-          repoToken: ${{ secrets.GITHUB_TOKEN }}
-          firebaseServiceAccount: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
-          projectId: gen-lang-client-0588372091
-          channelId: ${{ inputs.hosting_channel || 'live' }}
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          HOSTING_CHANNEL: ${{ inputs.hosting_channel }}
+        run: |
+          set -euo pipefail
+          if [ -n "${HOSTING_CHANNEL}" ] && [ "${HOSTING_CHANNEL}" != "live" ]; then
+            echo "::warning::Direct production deployment ignores preview channel '${HOSTING_CHANNEL}' and deploys to live Hosting."
+          fi
+          CREDS_FILE="${RUNNER_TEMP}/firebase-sa-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.json"
+          cleanup() {
+            if [ -f "${CREDS_FILE}" ]; then
+              if command -v shred >/dev/null 2>&1; then
+                shred -u -z "${CREDS_FILE}" >/dev/null 2>&1 || rm -f "${CREDS_FILE}"
+              else
+                rm -f "${CREDS_FILE}"
+              fi
+              echo "Removed temporary Firebase credentials file."
+            fi
+          }
+          trap cleanup EXIT INT TERM
+          umask 077
+          printf '%s' "${FIREBASE_SERVICE_ACCOUNT}" > "${CREDS_FILE}"
+          chmod 600 "${CREDS_FILE}"
+          node -e "const fs=require('fs'); const data=JSON.parse(fs.readFileSync(process.argv[1],'utf8')); if(!data.client_email||!data.private_key) process.exit(1);" "${CREDS_FILE}" \
+            || { echo "::error::FIREBASE_SERVICE_ACCOUNT secret is not valid service-account JSON."; exit 1; }
+          export GOOGLE_APPLICATION_CREDENTIALS="${CREDS_FILE}"
+          npx --yes firebase-tools@16.0.1 deploy --only hosting --project gen-lang-client-0588372091 --non-interactive
+
+      - name: Ensure temporary Firebase credentials are removed
+        if: always()
+        run: |
+          set +e
+          CREDS_FILE="${RUNNER_TEMP}/firebase-sa-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.json"
+          if [ -f "${CREDS_FILE}" ]; then
+            if command -v shred >/dev/null 2>&1; then
+              shred -u -z "${CREDS_FILE}" >/dev/null 2>&1 || rm -f "${CREDS_FILE}"
+            else
+              rm -f "${CREDS_FILE}"
+            fi
+            echo "Cleaned up temporary Firebase credentials file."
+          fi
 
       - name: Verify live Firebase Hosting android-update-manifest.json
-        if: steps.fb_check.outputs.configured == 'true' && (github.event_name == 'push' || inputs.deploy_hosting == true) && (inputs.hosting_channel == '' || inputs.hosting_channel == 'live')
+        if: steps.fb_check.outputs.configured == 'true' && (github.event_name == 'push' || inputs.deploy_hosting == true)
         run: |
           set -euo pipefail
           URL="https://gen-lang-client-0588372091.web.app/android-update-manifest.json?cb=$(date +%s)"
