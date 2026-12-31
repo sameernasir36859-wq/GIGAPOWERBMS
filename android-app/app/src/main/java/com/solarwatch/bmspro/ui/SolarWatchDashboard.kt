@@ -115,14 +115,14 @@ import com.solarwatch.bmspro.sync.RemoteFreshnessEvaluator
 import com.solarwatch.bmspro.sync.RemoteGatewayDevice
 import com.solarwatch.bmspro.ui.components.BatteryHealthCard
 import com.solarwatch.bmspro.ui.components.BatteryHealthEvaluator
+import com.solarwatch.bmspro.ui.components.CellMatrixGridCard
+import com.solarwatch.bmspro.ui.components.ConfigCommandCenterSection
 import com.solarwatch.bmspro.ui.components.DigitalClockCard
-import com.solarwatch.bmspro.ui.components.EnergyFlowSchematicCard
+import com.solarwatch.bmspro.ui.components.EnergyAnalyticsSuite
 import com.solarwatch.bmspro.ui.components.FirebaseUsagePanel
-import com.solarwatch.bmspro.ui.components.FuturisticVerticalBattery
-import com.solarwatch.bmspro.ui.components.InteractiveTelemetryGraphsCard
 import com.solarwatch.bmspro.ui.components.LiveDataHealthCard
 import com.solarwatch.bmspro.ui.components.LiveDataHealthEvaluator
-import com.solarwatch.bmspro.ui.components.PremiumSocGauge
+import com.solarwatch.bmspro.ui.components.LiveEnergyFlowHeroCard
 import com.solarwatch.bmspro.ui.components.ThemeSettingsCard
 import com.solarwatch.bmspro.ui.components.UpdateAvailableBanner
 import com.solarwatch.bmspro.ui.components.UpdateCenterCard
@@ -854,174 +854,14 @@ private fun DashboardTabContent(
     // 2. Digital Clock Widget
     DigitalClockCard(config = clockConfig, nowWallMs = serverNowMs)
 
-    // 3. Hero SOC Section — FuturisticVerticalBattery IMMEDIATELY LEFT of PremiumSocGauge
-    Card(
-        colors = CardDefaults.cardColors(containerColor = p.surface),
-        border = BorderStroke(1.dp, if (hasFault) p.danger else p.border)
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(
-                    Brush.verticalGradient(
-                        listOf(p.surface, p.inset.copy(alpha = 0.85f))
-                    )
-                )
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column {
-                    Text(
-                        text = "STATE OF CHARGE",
-                        color = p.textPrimary,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 12.sp,
-                        letterSpacing = 1.0.sp
-                    )
-                    Text(
-                        text = "${fresh.label}${telemetry?.source?.let { " · $it" } ?: ""}",
-                        color = when (fresh.state) {
-                            TelemetryFreshnessState.LIVE_DATA -> p.positive
-                            TelemetryFreshnessState.STALE -> p.warning
-                            else -> p.textMuted
-                        },
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 9.sp
-                    )
-                }
-                StatusChip(
-                    text = when {
-                        hasFault -> "${telemetry?.alarmCount} FAULT"
-                        isCharging -> "CHARGING"
-                        isDischarging -> "DISCHARGING"
-                        socInt != null -> "STANDBY"
-                        else -> "WAITING"
-                    },
-                    color = when {
-                        hasFault -> p.danger
-                        isCharging -> p.positive
-                        isDischarging -> p.accent
-                        else -> p.textMuted
-                    }
-                )
-            }
-
-            // Side-by-side horizontal row: Vertical Battery LEFT, Circular SOC Gauge RIGHT
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceEvenly,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                FuturisticVerticalBattery(
-                    socPercent = socInt,
-                    isCharging = isCharging,
-                    isDischarging = isDischarging,
-                    hasProtectionFault = hasFault
-                )
-                val gaugeOffline = !gw.isOnline ||
-                    fresh.state == com.solarwatch.bmspro.ui.TelemetryFreshnessState.DISCONNECTED
-                val gaugeStale = !gaugeOffline &&
-                    fresh.state == com.solarwatch.bmspro.ui.TelemetryFreshnessState.STALE
-                PremiumSocGauge(
-                    socPercent = socInt,
-                    socText = socInt?.let { "$it%" } ?: "--%",
-                    litSegments = socInt?.let { ((it + 5) / 10).coerceIn(0, 10) } ?: 0,
-                    statusLabel = when {
-                        socInt == null -> "NO DATA"
-                        gaugeOffline -> "OFFLINE"
-                        gaugeStale -> "STALE"
-                        hasFault -> "FAULT"
-                        isCharging -> "CHARGING"
-                        isDischarging -> "DISCHARGE"
-                        else -> "IDLE"
-                    },
-                    hasProtectionFault = hasFault,
-                    isCharging = isCharging,
-                    isDischarging = isDischarging,
-                    isOffline = gaugeOffline,
-                    isStale = gaugeStale
-                )
-            }
-
-            // Live Primary Telemetry KPI Grid
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                KpiBox(
-                    modifier = Modifier.weight(1f),
-                    label = "VOLTAGE",
-                    value = telemetry?.let { String.format(Locale.US, "%.2f V", it.packVoltageV) } ?: "-- V",
-                    accent = p.accent2
-                )
-                KpiBox(
-                    modifier = Modifier.weight(1f),
-                    label = "CURRENT",
-                    value = telemetry?.let {
-                        val sign = if (it.packCurrentA > 0) "+" else ""
-                        String.format(Locale.US, "%s%.2f A", sign, it.packCurrentA)
-                    } ?: "-- A",
-                    accent = if (isCharging) p.positive else if (isDischarging) p.accent else p.textPrimary
-                )
-                KpiBox(
-                    modifier = Modifier.weight(1f),
-                    label = "POWER",
-                    value = telemetry?.let { String.format(Locale.US, "%.0f W", abs(it.packPowerW)) } ?: "-- W",
-                    accent = p.accent
-                )
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                KpiBox(
-                    modifier = Modifier.weight(1f),
-                    label = "REMAIN / CAP",
-                    value = if (telemetry?.remainingCapacityAh != null) {
-                        val nom = telemetry.nominalCapacityAh?.roundToInt()?.let { "/${it}Ah" } ?: "Ah"
-                        String.format(Locale.US, "%.1f%s", telemetry.remainingCapacityAh, nom)
-                    } else "--",
-                    accent = p.textPrimary
-                )
-                KpiBox(
-                    modifier = Modifier.weight(1f),
-                    label = "SOH",
-                    value = telemetry?.sohPercent?.let { "${it.roundToInt()}%" } ?: "--%",
-                    accent = p.positive
-                )
-                KpiBox(
-                    modifier = Modifier.weight(1f),
-                    label = "CELL SPREAD",
-                    value = telemetry?.cellDiffMv?.let { "${it.roundToInt()} mV" } ?: "-- mV",
-                    accent = if ((telemetry?.cellDiffMv ?: 0.0) > 50.0) p.warning else p.positive
-                )
-            }
-        }
-    }
-
-    // 4. Live Energy Flow Schematic + Physical Cycle Count
-    EnergyFlowSchematicCard(
-        socPercent = socInt,
-        socText = socInt?.let { "$it%" } ?: "--%",
-        packPowerText = telemetry?.let { String.format(Locale.US, "%.0f W", abs(it.packPowerW)) } ?: "-- W",
-        packCurrentA = currentA,
-        chargeMosfetOn = telemetry?.chargeMosfetOn,
-        dischargeMosfetOn = telemetry?.dischargeMosfetOn,
-        mosfetTempText = telemetry?.mosfetTempC?.let { String.format(Locale.US, "%.1f °C", it) } ?: "-- °C",
-        cycleValueText = cycleDisplay.valueText,
-        cycleStatusLabel = when (cycleDisplay.statusKind) {
-            BatteryCycleStatusKind.ACTUAL_LIVE -> "Actual"
-            BatteryCycleStatusKind.LAST_KNOWN -> "Last known"
-            BatteryCycleStatusKind.COMMUNICATION_FAILURE -> "Comm fail"
-            BatteryCycleStatusKind.UNAVAILABLE -> "Unavailable"
-        }
+    // 3. Premium Live Energy Flow & Animated Battery Hero Centerpiece
+    LiveEnergyFlowHeroCard(
+        telemetry = telemetry,
+        gatewayHealth = gw,
+        freshness = fresh,
+        rtdbConnected = snap.rtdbConnected,
+        cycleDisplay = cycleDisplay,
+        serverNowMs = serverNowMs
     )
 
     // 5. Compact Audible SOC Alarm Strip
@@ -1193,110 +1033,23 @@ private fun DashboardTabContent(
     }
     BatteryHealthCard(assessment = healthAssessment)
 
-    // 7. Individual Cell Voltages Grid
-    val cells = snap.cellCards(serverNowMs)
-    Card(
-        colors = CardDefaults.cardColors(containerColor = p.surface),
-        border = BorderStroke(1.dp, p.border)
-    ) {
-        Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "Cell Voltages (${telemetry?.cellVoltagesV?.size ?: 0}S)",
-                    color = p.textPrimary,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 13.sp
-                )
-                Text(
-                    text = "Min ${telemetry?.cellMinV?.let { String.format(Locale.US, "%.3fV", it) } ?: "--"} · Max ${telemetry?.cellMaxV?.let { String.format(Locale.US, "%.3fV", it) } ?: "--"}",
-                    color = p.textMuted,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 9.sp
-                )
-            }
-            cells.chunked(2).forEach { pair ->
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    pair.forEach { cell ->
-                        val borderColor = when {
-                            cell.isHighest -> p.positive
-                            cell.isLowest -> p.warning
-                            cell.isBalancing -> p.accent
-                            else -> p.border
-                        }
-                        Row(
-                            modifier = Modifier
-                                .weight(1f)
-                                .background(p.inset, RoundedCornerShape(8.dp))
-                                .border(1.dp, borderColor, RoundedCornerShape(8.dp))
-                                .padding(horizontal = 10.dp, vertical = 7.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "C${cell.cellNumber}",
-                                color = p.textMuted,
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 10.sp
-                            )
-                            Column(horizontalAlignment = Alignment.End) {
-                                Text(
-                                    text = cell.voltageText,
-                                    color = p.textPrimary,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 12.sp
-                                )
-                                Text(
-                                    text = cell.deltaText,
-                                    color = when {
-                                        cell.isHighest -> p.positive
-                                        cell.isLowest -> p.warning
-                                        else -> p.textMuted
-                                    },
-                                    fontFamily = FontFamily.Monospace,
-                                    fontSize = 9.sp
-                                )
-                            }
-                        }
-                    }
-                    if (pair.size == 1) Spacer(modifier = Modifier.weight(1f))
-                }
-            }
-        }
-    }
+    // 7. Advanced Graphical 8-Cell Voltage Matrix
+    CellMatrixGridCard(
+        assessment = healthAssessment,
+        telemetry = telemetry,
+        showThermalProbes = false
+    )
 
     // 8. Interactive Live Graphs (Firestore History + Live RTDB Stream)
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.End,
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        if (snap.isLoadingHistory) {
-            CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
-            Spacer(modifier = Modifier.width(6.dp))
-        }
-        TextButton(onClick = onRefreshHistory) {
-            Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(15.dp))
-            Spacer(modifier = Modifier.width(4.dp))
-            Text("Refresh Cloud History", fontSize = 11.sp)
-        }
-    }
-    InteractiveTelemetryGraphsCard(
+    EnergyAnalyticsSuite(
         samples = snap.historySamples,
         preferences = graphConfig,
         onUpdatePreferences = onUpdateGraph,
-        nowWallMs = serverNowMs
+        isLoadingHistory = snap.isLoadingHistory,
+        historyError = snap.historyError,
+        onRefreshHistory = onRefreshHistory,
+        nowWallMs = serverNowMs,
+        showAnalyticsSummary = false
     )
 }
 
@@ -1502,368 +1255,11 @@ private fun RemoteConfigControlTab(
     gatewayOnline: Boolean,
     onDispatchCommand: suspend (paramId: String, targetName: String, prevVal: String, nextVal: String) -> Result<String>
 ) {
-    val p = LocalGigaPowerPalette.current
-    val scope = rememberCoroutineScope()
-    var selectedCategory by remember { mutableStateOf(AndroidConfigCategory.VOLTAGE) }
-    var editingSpec by remember { mutableStateOf<AndroidBmsParamSpec?>(null) }
-    var editInput by remember { mutableStateOf("") }
-    var validationError by remember { mutableStateOf<String?>(null) }
-    var warningBanner by remember { mutableStateOf<String?>(null) }
-    var pendingMosfetToggle by remember { mutableStateOf<Triple<String, String, Boolean>?>(null) }
-    var cutoffConfirmText by remember { mutableStateOf("") }
-
-    val activeParams = snap.activeConfig?.parameters.orEmpty()
-    val chemistry = when (snap.activeConfig?.chemistry?.uppercase(Locale.US)) {
-        "NCM" -> Chemistry.NCM
-        "LTO" -> Chemistry.LTO
-        else -> Chemistry.LFP
-    }
-    val canSend = snap.auth.signedIn && snap.auth.emailVerified && !snap.selectedDeviceId.isNullOrBlank() && gatewayOnline && !snap.commandDispatchBusy
-
-    // Remote Architecture Status Header
-    Card(
-        colors = CardDefaults.cardColors(containerColor = p.surface),
-        border = BorderStroke(1.dp, if (gatewayOnline) p.accent else p.warning)
-    ) {
-        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "Remote Config & Control",
-                    color = p.textPrimary,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 14.sp
-                )
-                StatusChip(
-                    text = if (gatewayOnline) "GATEWAY READY" else "GATEWAY OFFLINE",
-                    color = if (gatewayOnline) p.positive else p.danger
-                )
-            }
-            Text(
-                text = "Commands are queued securely in Firebase for your existing Android Gateway phone to execute on the JK BMS and verify via physical read-back.",
-                color = p.textMuted,
-                fontSize = 11.sp
-            )
-            if (!snap.lastCommandMessage.isNullOrBlank()) {
-                Text(
-                    text = snap.lastCommandMessage,
-                    color = p.accent,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 10.sp
-                )
-            }
-        }
-    }
-
-    // Remote MOSFET Quick Controls
-    Card(
-        colors = CardDefaults.cardColors(containerColor = p.surface),
-        border = BorderStroke(1.dp, p.border)
-    ) {
-        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(
-                text = "Remote MOSFET & Balancer Switches",
-                color = p.textPrimary,
-                fontWeight = FontWeight.Bold,
-                fontSize = 13.sp
-            )
-            val t = snap.latestTelemetry
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                RemoteSwitchTile(
-                    modifier = Modifier.weight(1f),
-                    label = "CHARGE",
-                    isOn = t?.chargeMosfetOn,
-                    enabled = canSend,
-                    accent = p.positive,
-                    onClick = {
-                        val nextOn = !(t?.chargeMosfetOn ?: true)
-                        pendingMosfetToggle = Triple("charge_mosfet", "Charge MOSFET", nextOn)
-                        cutoffConfirmText = ""
-                    }
-                )
-                RemoteSwitchTile(
-                    modifier = Modifier.weight(1f),
-                    label = "DISCHARGE",
-                    isOn = t?.dischargeMosfetOn,
-                    enabled = canSend,
-                    accent = p.accent,
-                    onClick = {
-                        val nextOn = !(t?.dischargeMosfetOn ?: true)
-                        pendingMosfetToggle = Triple("discharge_mosfet", "Discharge MOSFET", nextOn)
-                        cutoffConfirmText = ""
-                    }
-                )
-                RemoteSwitchTile(
-                    modifier = Modifier.weight(1f),
-                    label = "BALANCER",
-                    isOn = t?.balancerEnabled,
-                    enabled = canSend,
-                    accent = p.warning,
-                    onClick = {
-                        val nextOn = !(t?.balancerEnabled ?: false)
-                        scope.launch {
-                            onDispatchCommand(
-                                "balancer_enabled",
-                                "Active Balancer",
-                                (t?.balancerEnabled ?: false).toString(),
-                                nextOn.toString()
-                            )
-                        }
-                    }
-                )
-            }
-        }
-    }
-
-    // Parameter Categories
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .horizontalScroll(rememberScrollState()),
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
-    ) {
-        AndroidConfigCategory.entries.forEach { cat ->
-            FilterChip(
-                selected = selectedCategory == cat,
-                onClick = { selectedCategory = cat },
-                label = { Text(cat.label, fontSize = 10.sp) }
-            )
-        }
-    }
-
-    val paramsInCat = AndroidBmsParameterCatalog.ALL_PARAMS.filter { it.category == selectedCategory }
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        paramsInCat.forEach { spec ->
-            val currentVal = activeParams[spec.id] ?: "--"
-            Card(
-                colors = CardDefaults.cardColors(containerColor = p.surface),
-                border = BorderStroke(1.dp, if (spec.criticalSafety) p.warning.copy(alpha = 0.55f) else p.border)
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(12.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                        Text(spec.name, color = p.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
-                        Text(spec.description, color = p.textMuted, fontSize = 10.sp)
-                        Text(
-                            text = "Cloud value: $currentVal ${if (currentVal != "--") spec.unit else ""}".trim(),
-                            color = p.accent,
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 10.sp
-                        )
-                    }
-                    if (!spec.readOnly) {
-                        OutlinedButton(
-                            onClick = {
-                                editingSpec = spec
-                                editInput = if (currentVal == "--") "" else currentVal
-                                validationError = null
-                                warningBanner = null
-                            },
-                            enabled = canSend,
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-                        ) {
-                            Text("Edit", fontSize = 11.sp)
-                        }
-                    } else {
-                        StatusChip("READ ONLY", p.textMuted)
-                    }
-                }
-            }
-        }
-    }
-
-    // Recent Remote Command Queue Status
-    Card(
-        colors = CardDefaults.cardColors(containerColor = p.surface),
-        border = BorderStroke(1.dp, p.border)
-    ) {
-        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(
-                text = "Remote Command Queue (${snap.remoteCommands.size})",
-                color = p.textPrimary,
-                fontWeight = FontWeight.Bold,
-                fontSize = 13.sp
-            )
-            if (snap.remoteCommands.isEmpty()) {
-                Text(
-                    text = "No remote commands queued yet. Changes are never marked successful until the gateway verifies physical JK BMS read-back.",
-                    color = p.textMuted,
-                    fontSize = 11.sp
-                )
-            } else {
-                snap.remoteCommands.take(10).forEach { cmd: RemoteCommandRecord ->
-                    val statusColor = when {
-                        RemoteFreshnessEvaluator.isCommandConfirmedSuccess(cmd.status, cmd.verifiedValue) -> p.positive
-                        cmd.status == "rejected" || cmd.status == "failed_offline" || cmd.status == "expired" -> p.danger
-                        else -> p.warning
-                    }
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(p.inset, RoundedCornerShape(8.dp))
-                            .border(1.dp, p.border, RoundedCornerShape(8.dp))
-                            .padding(10.dp),
-                        verticalArrangement = Arrangement.spacedBy(2.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text(
-                                text = "${cmd.paramId} → ${cmd.requestedValue}",
-                                color = p.textPrimary,
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 11.sp
-                            )
-                            StatusChip(RemoteFreshnessEvaluator.commandStatusLabel(cmd.status), statusColor)
-                        }
-                        Text(
-                            text = buildString {
-                                append(cmd.commandId)
-                                cmd.verifiedValue?.let { append(" · Readback: $it") }
-                                cmd.errorMessage?.let { append(" · $it") }
-                            },
-                            color = p.textMuted,
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 9.sp
-                        )
-                    }
-                }
-            }
-        }
-    }
-
-    // Parameter Edit Dialog
-    editingSpec?.let { spec ->
-        AlertDialog(
-            onDismissRequest = { editingSpec = null },
-            title = { Text("Remote Edit: ${spec.name}", fontSize = 15.sp, fontWeight = FontWeight.Bold) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(spec.description, fontSize = 11.sp)
-                    if (spec.dataType == AndroidParamDataType.BOOLEAN) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            FilterChip(selected = editInput == "true", onClick = { editInput = "true" }, label = { Text("ON") })
-                            FilterChip(selected = editInput == "false", onClick = { editInput = "false" }, label = { Text("OFF") })
-                        }
-                    } else if (spec.dataType == AndroidParamDataType.ENUM) {
-                        Row(
-                            modifier = Modifier.horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            spec.enumOptions.forEach { opt ->
-                                FilterChip(
-                                    selected = editInput.equals(opt, ignoreCase = true),
-                                    onClick = { editInput = opt },
-                                    label = { Text(opt, fontSize = 10.sp) }
-                                )
-                            }
-                        }
-                    } else {
-                        OutlinedTextField(
-                            value = editInput,
-                            onValueChange = {
-                                editInput = it
-                                validationError = null
-                            },
-                            label = { Text("Value (${spec.unit})") },
-                            singleLine = true
-                        )
-                    }
-                    validationError?.let { Text(it, color = p.danger, fontSize = 11.sp) }
-                    warningBanner?.let { Text(it, color = p.warning, fontSize = 11.sp) }
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        val check = SafetyEngine.validateParameterWrite(
-                            spec = spec,
-                            rawNextValue = editInput,
-                            currentValues = activeParams,
-                            chemistry = chemistry,
-                            protocolVersion = JkProtocolVersion.JK02_32S
-                        )
-                        when (check) {
-                            is SafetyCheckResult.Blocked -> {
-                                validationError = check.reason
-                            }
-                            is SafetyCheckResult.Warning, SafetyCheckResult.Valid -> {
-                                if (check is SafetyCheckResult.Warning) warningBanner = check.message
-                                val prev = activeParams[spec.id] ?: ""
-                                val nextVal = editInput.trim()
-                                editingSpec = null
-                                scope.launch {
-                                    onDispatchCommand(spec.id, spec.name, prev, nextVal)
-                                }
-                            }
-                        }
-                    }
-                ) { Text("Queue Command") }
-            },
-            dismissButton = {
-                TextButton(onClick = { editingSpec = null }) { Text("Cancel") }
-            }
-        )
-    }
-
-    // MOSFET Safety Confirmation Dialog
-    pendingMosfetToggle?.let { (paramId, name, nextOn) ->
-        val requiresTypedConfirm = !nextOn
-        AlertDialog(
-            onDismissRequest = { pendingMosfetToggle = null },
-            title = { Text("Confirm Remote $name", fontSize = 15.sp, fontWeight = FontWeight.Bold) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        text = if (nextOn) {
-                            "Send an authenticated command to turn $name ON via your gateway phone?"
-                        } else {
-                            "Warning: Disabling $name interrupts battery current flow! Type CONFIRM OFF below to queue this remote command."
-                        },
-                        fontSize = 12.sp
-                    )
-                    if (requiresTypedConfirm) {
-                        OutlinedTextField(
-                            value = cutoffConfirmText,
-                            onValueChange = { cutoffConfirmText = it },
-                            label = { Text("Type CONFIRM OFF") },
-                            singleLine = true
-                        )
-                    }
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        pendingMosfetToggle = null
-                        scope.launch {
-                            onDispatchCommand(paramId, name, (!nextOn).toString(), nextOn.toString())
-                        }
-                    },
-                    enabled = !requiresTypedConfirm || cutoffConfirmText.trim().equals("CONFIRM OFF", ignoreCase = true),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = if (nextOn) p.positive else p.danger,
-                        contentColor = Color.White
-                    )
-                ) {
-                    Text(if (nextOn) "Send ON" else "Send OFF")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { pendingMosfetToggle = null }) { Text("Cancel") }
-            }
-        )
-    }
+    ConfigCommandCenterSection(
+        snap = snap,
+        gatewayOnline = gatewayOnline,
+        onDispatchCommand = onDispatchCommand
+    )
 }
 
 @Composable
@@ -2268,140 +1664,38 @@ private fun CellMatrixTab(
     snap: RemoteDashboardSnapshot,
     serverNowMs: Long
 ) {
-    val p = LocalGigaPowerPalette.current
     val telemetry = snap.latestTelemetry
-    val cells = snap.cellCards(serverNowMs)
+    val gw = snap.gatewayHealth(serverNowMs)
+    val fresh = snap.freshness(serverNowMs)
+    val currentA = telemetry?.packCurrentA
+    val isCharging = (currentA ?: 0.0) > 0.15
+    val isDischarging = (currentA ?: 0.0) < -0.15
 
-    Card(
-        colors = CardDefaults.cardColors(containerColor = p.surface),
-        border = BorderStroke(1.dp, p.border)
+    val assessment = remember(
+        telemetry,
+        snap.activeConfig,
+        gw.isOnline,
+        fresh.state,
+        isCharging,
+        isDischarging
     ) {
-        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "Cell Matrix (${telemetry?.cellVoltagesV?.size ?: 0}S)",
-                    color = p.textPrimary,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 14.sp
-                )
-                Text(
-                    text = "Δ ${telemetry?.cellDiffMv?.let { "${it.roundToInt()} mV" } ?: "--"}",
-                    color = p.accent,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 12.sp
-                )
-            }
-
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                KpiBox(
-                    modifier = Modifier.weight(1f),
-                    label = "MIN CELL",
-                    value = telemetry?.cellMinV?.let { String.format(Locale.US, "%.3fV", it) } ?: "--",
-                    accent = p.warning
-                )
-                KpiBox(
-                    modifier = Modifier.weight(1f),
-                    label = "MAX CELL",
-                    value = telemetry?.cellMaxV?.let { String.format(Locale.US, "%.3fV", it) } ?: "--",
-                    accent = p.positive
-                )
-                KpiBox(
-                    modifier = Modifier.weight(1f),
-                    label = "BALANCER",
-                    value = when (telemetry?.isBalancingActive) {
-                        true -> telemetry.balancingCurrentA?.let { String.format(Locale.US, "%.2fA", it) } ?: "ACTIVE"
-                        false -> if (telemetry.balancerEnabled == true) "ARMED" else "OFF"
-                        null -> "--"
-                    },
-                    accent = p.accent
-                )
-            }
-
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                KpiBox(
-                    modifier = Modifier.weight(1f),
-                    label = "MOSFET",
-                    value = telemetry?.mosfetTempC?.let { String.format(Locale.US, "%.1f°C", it) } ?: "--",
-                    accent = p.warning
-                )
-                KpiBox(
-                    modifier = Modifier.weight(1f),
-                    label = "TEMP 1",
-                    value = telemetry?.batteryTemp1C?.let { String.format(Locale.US, "%.1f°C", it) } ?: "--",
-                    accent = p.positive
-                )
-                KpiBox(
-                    modifier = Modifier.weight(1f),
-                    label = "TEMP 2",
-                    value = telemetry?.batteryTemp2C?.let { String.format(Locale.US, "%.1f°C", it) } ?: "--",
-                    accent = p.accent
-                )
-            }
-
-            if (cells.isEmpty()) {
-                Text(
-                    text = "Waiting for live cell voltages from the Firebase gateway.",
-                    color = p.textMuted,
-                    fontSize = 12.sp
-                )
-            } else {
-                cells.chunked(2).forEach { pair ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        pair.forEach { cell ->
-                            val borderColor = when {
-                                cell.isHighest -> p.positive
-                                cell.isLowest -> p.warning
-                                cell.isBalancing -> p.accent
-                                else -> p.border
-                            }
-                            Column(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .background(p.inset, RoundedCornerShape(10.dp))
-                                    .border(1.dp, borderColor, RoundedCornerShape(10.dp))
-                                    .padding(10.dp),
-                                verticalArrangement = Arrangement.spacedBy(3.dp)
-                            ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Text(
-                                        text = "Cell ${cell.cellNumber}${if (cell.isBalancing) " · BAL" else ""}",
-                                        color = p.textMuted,
-                                        fontFamily = FontFamily.Monospace,
-                                        fontSize = 10.sp
-                                    )
-                                    Text(
-                                        text = cell.deltaText,
-                                        color = borderColor,
-                                        fontFamily = FontFamily.Monospace,
-                                        fontSize = 9.sp
-                                    )
-                                }
-                                Text(
-                                    text = cell.voltageText,
-                                    color = p.textPrimary,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 14.sp
-                                )
-                            }
-                        }
-                        if (pair.size == 1) Spacer(modifier = Modifier.weight(1f))
-                    }
-                }
-            }
-        }
+        BatteryHealthEvaluator.evaluate(
+            telemetry = telemetry,
+            activeConfig = snap.activeConfig,
+            gatewayOnline = gw.isOnline,
+            freshnessState = fresh.state,
+            isCharging = isCharging,
+            isDischarging = isDischarging
+        )
     }
+
+    CellMatrixGridCard(
+        assessment = assessment,
+        telemetry = telemetry,
+        showThermalProbes = true
+    )
+
+    BatteryHealthCard(assessment = assessment)
 }
 
 @Composable
@@ -2470,11 +1764,15 @@ private fun HistoryAndExportsTab(
         }
     }
 
-    InteractiveTelemetryGraphsCard(
+    EnergyAnalyticsSuite(
         samples = samples,
         preferences = graphConfig,
         onUpdatePreferences = onUpdateGraph,
-        nowWallMs = serverNowMs
+        isLoadingHistory = snap.isLoadingHistory,
+        historyError = snap.historyError,
+        onRefreshHistory = onRefreshHistory,
+        nowWallMs = serverNowMs,
+        showAnalyticsSummary = true
     )
 }
 
