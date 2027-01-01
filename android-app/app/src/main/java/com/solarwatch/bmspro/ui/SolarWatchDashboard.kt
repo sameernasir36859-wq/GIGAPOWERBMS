@@ -113,6 +113,7 @@ import com.solarwatch.bmspro.sync.RemoteDashboardSnapshot
 import com.solarwatch.bmspro.sync.RemoteFirebaseDashboardRepository
 import com.solarwatch.bmspro.sync.RemoteFreshnessEvaluator
 import com.solarwatch.bmspro.sync.RemoteGatewayDevice
+import com.solarwatch.bmspro.ui.components.BatteryAnalyticsScreen
 import com.solarwatch.bmspro.ui.components.BatteryHealthCard
 import com.solarwatch.bmspro.ui.components.BatteryHealthEvaluator
 import com.solarwatch.bmspro.ui.components.CellMatrixGridCard
@@ -145,6 +146,7 @@ private enum class RemoteDashboardTab(val label: String, val fullTitle: String, 
     OVERVIEW("Overview", "Overview", "Monitor"),
     CELLS("Cells", "Cell Matrix", "Monitor"),
     HISTORY("History", "History & Exports", "Monitor"),
+    BATTERY_ANALYTICS("Analytics", "Battery Analytics", "Monitor"),
     CONTROLS("Controls", "Controls", "Control"),
     CONFIG("Config", "Configuration", "Control"),
     CONNECTION("Connect", "Connection", "System"),
@@ -298,6 +300,7 @@ fun SolarWatchDashboardRoot(
                                         RemoteDashboardTab.OVERVIEW -> Icons.Rounded.Dashboard
                                         RemoteDashboardTab.CELLS -> Icons.Rounded.GridView
                                         RemoteDashboardTab.HISTORY -> Icons.Rounded.History
+                                        RemoteDashboardTab.BATTERY_ANALYTICS -> Icons.Rounded.Analytics
                                         RemoteDashboardTab.CONTROLS -> Icons.Rounded.PowerSettingsNew
                                         RemoteDashboardTab.CONFIG -> Icons.Rounded.Settings
                                         RemoteDashboardTab.CONNECTION -> Icons.Rounded.Wifi
@@ -485,6 +488,14 @@ fun SolarWatchDashboardRoot(
                                         onRefreshHistory = { remoteRepo.loadHistoryNow() },
                                         onShareExport = onShareDiagnosticReport,
                                         onCopyExport = onCopyDiagnosticReport
+                                    )
+                                }
+
+                                RemoteDashboardTab.BATTERY_ANALYTICS -> {
+                                    BatteryAnalyticsScreen(
+                                        snap = snap,
+                                        serverNowMs = serverNowMs,
+                                        onRefreshHistory = { remoteRepo.loadHistoryNow() }
                                     )
                                 }
 

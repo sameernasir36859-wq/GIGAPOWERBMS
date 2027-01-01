@@ -1,5 +1,8 @@
 package com.solarwatch.bmspro.ui.components
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -10,13 +13,16 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -25,15 +31,21 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Analytics
+import androidx.compose.material.icons.rounded.ChevronLeft
+import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeviceThermostat
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.ShowChart
 import androidx.compose.material.icons.rounded.TrendingDown
 import androidx.compose.material.icons.rounded.TrendingFlat
 import androidx.compose.material.icons.rounded.TrendingUp
+import androidx.compose.material.icons.rounded.ZoomIn
+import androidx.compose.material.icons.rounded.ZoomOut
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -44,13 +56,16 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -59,9 +74,12 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.solarwatch.bmspro.ui.theme.GigaPowerThemes
@@ -77,12 +95,14 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * Unified Historical Graphs + Energy Analytics Summary section.
+ * Unified Historical Telemetry Graph + Energy Analytics Summary section.
  *
  * Strictly plots and summarizes real stored/streamed [TelemetryHistorySample] records:
- * - Breaks line paths across missing data gaps (never interpolates missing telemetry).
- * - Displays explicit unavailable state for Temperature History (not stored in history schema).
- * - Clearly distinguishes Measured values from Calculated statistics.
+ * - Deduplicates identical timestamps and sorts strictly chronologically by timestampMs.
+ * - Breaks line paths and shades intervals across communication gaps (never interpolates).
+ * - Displays an honest unavailable state for Temperature History (not stored in history schema).
+ * - Uses bucketed min/max decimation ONLY for rendering very large series; statistics and
+ *   interactive touch inspection always operate on the original real samples.
  */
 @Composable
 fun EnergyAnalyticsSuite(
@@ -105,6 +125,8 @@ fun EnergyAnalyticsSuite(
 
     val filtered = remember(samples, selectedRange, nowWallMs / 5000L) {
         EnergyAnalyticsEvaluator.filterByRange(samples, selectedRange, nowWallMs)
+            .distinctBy { it.timestampMs }
+            .sortedBy { it.timestampMs }
     }
     val summary = remember(filtered, nowWallMs / 5000L) {
         EnergyAnalyticsEvaluator.computeSummary(
@@ -154,6 +176,25 @@ fun EnergyAnalyticsSuite(
     }
 }
 
+private data class GraphWindowStats(
+    val minVal: Double,
+    val maxVal: Double,
+    val avgVal: Double,
+    val latestVal: Double?,
+    val firstVal: Double?,
+    val minIndex: Int?,
+    val maxIndex: Int?,
+    val latestIndex: Int?,
+    val validCount: Int
+)
+
+private data class MetricVisualPalette(
+    val primary: Color,
+    val softBg: Color,
+    val border: Color,
+    val negative: Color
+)
+
 @Composable
 private fun ProfessionalHistoryGraphCard(
     filtered: List<TelemetryHistorySample>,
@@ -169,23 +210,49 @@ private fun ProfessionalHistoryGraphCard(
     onUpdateHiddenCells: (Set<Int>) -> Unit,
     onRefreshHistory: () -> Unit
 ) {
-    val p = LocalGigaPowerPalette.current
-    val isDark = p.isDark
+    // Clean light instrument surface matching the upgraded visual direction
+    val cardBg = Color(0xFFFFFFFF)
+    val cardBorder = Color(0xFFDCE6F0)
+    val plotTopBg = Color(0xFFF6FAFE)
+    val plotBottomBg = Color(0xFFFFFFFF)
+    val subtleSurface = Color(0xFFF1F6FB)
+    val hairline = Color(0xFFD6E3EF)
+    val gridLine = Color(0xFFE2ECF5)
 
-    val cardBg = if (isDark) Color(0xFF0A1118) else p.surface
-    val recessedBg = if (isDark) Color(0xFF050A10) else p.inset
-    val hairline = if (isDark) Color(0xFF1D2B3A) else p.border
+    val textPrimary = Color(0xFF0F172A)
+    val textSecondary = Color(0xFF475569)
+    val textMuted = Color(0xFF64748B)
 
-    val emerald = if (isDark) Color(0xFF10B981) else Color(0xFF059669)
-    val emeraldBright = if (isDark) Color(0xFF34D399) else Color(0xFF047857)
-    val cyan = if (isDark) Color(0xFF06B6D4) else Color(0xFF0891B2)
-    val cyanBright = if (isDark) Color(0xFF22D3EE) else Color(0xFF0E7490)
-    val amber = if (isDark) Color(0xFFF59E0B) else Color(0xFFD97706)
-    val danger = if (isDark) Color(0xFFEF4444) else Color(0xFFDC2626)
+    val emerald = Color(0xFF059669)
+    val emeraldBright = Color(0xFF10B981)
+    val teal = Color(0xFF0E7490)
+    val cyan = Color(0xFF0891B2)
+    val cyanBright = Color(0xFF06B6D4)
+    val amber = Color(0xFFD97706)
+    val danger = Color(0xFFDC2626)
 
-    var selectedIdx by remember(filtered.size, selectedMetric, selectedRange) {
+    val metricPalette = remember(selectedMetric) {
+        when (selectedMetric) {
+            AnalyticsChartMetric.SOC -> MetricVisualPalette(emerald, Color(0xFFECFDF5), Color(0xFF6EE7B7), cyan)
+            AnalyticsChartMetric.VOLTAGE -> MetricVisualPalette(teal, Color(0xFFECFEFF), Color(0xFF67E8F9), danger)
+            AnalyticsChartMetric.CURRENT -> MetricVisualPalette(emerald, Color(0xFFECFDF5), Color(0xFF6EE7B7), cyan)
+            AnalyticsChartMetric.POWER -> MetricVisualPalette(cyan, Color(0xFFF0F9FF), Color(0xFF7DD3FC), teal)
+            AnalyticsChartMetric.TREND -> MetricVisualPalette(emeraldBright, Color(0xFFECFDF5), Color(0xFF6EE7B7), cyanBright)
+            AnalyticsChartMetric.CELLS -> MetricVisualPalette(teal, Color(0xFFF0F9FF), Color(0xFF7DD3FC), teal)
+            AnalyticsChartMetric.DELTA -> MetricVisualPalette(amber, Color(0xFFFFFBEB), Color(0xFFFCD34D), amber)
+            AnalyticsChartMetric.TEMPERATURE -> MetricVisualPalette(amber, Color(0xFFFFFBEB), Color(0xFFFCD34D), amber)
+        }
+    }
+
+    // Zoom & pan state (non-interfering with vertical dashboard scroll)
+    var zoomFactor by remember(selectedRange, selectedMetric) { mutableFloatStateOf(1f) }
+    var panOffsetFraction by remember(selectedRange, selectedMetric) { mutableFloatStateOf(0f) }
+
+    // Inspection state: tap pins tooltip until dismissed/changed; drag updates live & clears on release
+    var selectedIdx by remember(filtered.size, selectedMetric, selectedRange, zoomFactor, panOffsetFraction) {
         mutableStateOf<Int?>(null)
     }
+    var isDragging by remember { mutableStateOf(false) }
 
     val cellCount = remember(filtered) {
         val firstWithCells = filtered.firstOrNull { it.cellVoltagesV.isNotEmpty() }
@@ -193,26 +260,96 @@ private fun ProfessionalHistoryGraphCard(
     }
     val visibleCells = (1..cellCount).filter { it !in hiddenCells }
 
-    val timeFmt = remember(selectedRange) {
-        when (selectedRange) {
-            AnalyticsTimeRange.D7, AnalyticsTimeRange.D30 -> SimpleDateFormat("MMM d", Locale.getDefault())
-            AnalyticsTimeRange.H24 -> SimpleDateFormat("HH:mm", Locale.getDefault())
+    // Compute visible slice for zoom/pan
+    val visibleWindow = remember(filtered, zoomFactor, panOffsetFraction) {
+        if (filtered.size < 2 || zoomFactor <= 1.01f) {
+            filtered
+        } else {
+            val fullMinTs = filtered.first().timestampMs
+            val fullMaxTs = filtered.last().timestampMs
+            val fullSpan = max(1L, fullMaxTs - fullMinTs)
+            val winSpan = (fullSpan / zoomFactor).toLong().coerceAtLeast(1000L)
+            val maxStart = (fullMaxTs - winSpan).coerceAtLeast(fullMinTs)
+            val clampedPan = panOffsetFraction.coerceIn(0f, 1f)
+            val winStart = fullMinTs + ((maxStart - fullMinTs) * clampedPan).toLong()
+            val winEnd = winStart + winSpan
+            filtered.filter { it.timestampMs in winStart..winEnd }.ifEmpty { filtered.takeLast(2) }
+        }
+    }
+
+    // Detect communication gaps inside the visible window
+    val gapCount = remember(visibleWindow, selectedRange) {
+        var count = 0
+        for (i in 1 until visibleWindow.size) {
+            if (EnergyAnalyticsEvaluator.hasGapBetween(visibleWindow[i - 1].timestampMs, visibleWindow[i].timestampMs, selectedRange)) {
+                count++
+            }
+        }
+        count
+    }
+
+    // Render-only decimation for very large datasets (preserves original visibleWindow for stats & inspection)
+    val renderSamples = remember(visibleWindow, selectedMetric) {
+        decimateForRender(visibleWindow, selectedMetric, maxVertices = 180)
+    }
+
+    val stats = remember(visibleWindow, selectedMetric, visibleCells) {
+        computeWindowStats(visibleWindow, selectedMetric, visibleCells)
+    }
+
+    val timeFmt = remember(selectedRange, zoomFactor) {
+        when {
+            selectedRange == AnalyticsTimeRange.D7 || selectedRange == AnalyticsTimeRange.D30 ->
+                if (zoomFactor >= 2f) SimpleDateFormat("MMM d HH:mm", Locale.getDefault())
+                else SimpleDateFormat("MMM d", Locale.getDefault())
+            selectedRange == AnalyticsTimeRange.H24 -> SimpleDateFormat("HH:mm", Locale.getDefault())
             else -> SimpleDateFormat("HH:mm:ss", Locale.getDefault())
         }
     }
     val detailTimeFmt = remember { SimpleDateFormat("MMM d, HH:mm:ss", Locale.getDefault()) }
 
+    val statusText = when {
+        !historyError.isNullOrBlank() -> "ERR"
+        summary.isStaleWindow && filtered.isNotEmpty() -> "STALE"
+        filtered.isEmpty() -> "WAIT"
+        selectedRange == AnalyticsTimeRange.H1 && !summary.isStaleWindow -> "LIVE"
+        else -> "HIST"
+    }
+    val statusColor = when (statusText) {
+        "LIVE" -> emerald
+        "HIST" -> teal
+        "STALE" -> amber
+        "ERR" -> danger
+        else -> textMuted
+    }
+    val statusBg = when (statusText) {
+        "LIVE" -> Color(0xFFDCFCE7)
+        "HIST" -> Color(0xFFE0F2FE)
+        "STALE" -> Color(0xFFFEF3C7)
+        "ERR" -> Color(0xFFFEE2E2)
+        else -> Color(0xFFF1F5F9)
+    }
+
+    // Determine period trend delta (latest vs first valid sample in visible window)
+    val trendDelta = if (stats.firstVal != null && stats.latestVal != null && stats.validCount >= 2) {
+        stats.latestVal - stats.firstVal
+    } else null
+
     Card(
-        shape = RoundedCornerShape(20.dp),
+        shape = RoundedCornerShape(24.dp),
         colors = CardDefaults.cardColors(containerColor = cardBg),
-        border = BorderStroke(1.dp, hairline),
+        border = BorderStroke(1.2.dp, cardBorder),
+        elevation = CardDefaults.cardElevation(defaultElevation = 3.dp),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(cardBg)
+                .padding(horizontal = 15.dp, vertical = 15.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // Header
+            // 1. Advanced Chart Header
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -220,145 +357,312 @@ private fun ProfessionalHistoryGraphCard(
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.weight(1f)
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.weight(1f).padding(end = 6.dp)
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(32.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(emerald.copy(alpha = 0.14f)),
+                            .size(38.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(metricPalette.softBg)
+                            .border(1.2.dp, metricPalette.border, RoundedCornerShape(12.dp)),
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.ShowChart,
-                            contentDescription = null,
-                            tint = emeraldBright,
-                            modifier = Modifier.size(18.dp)
+                            contentDescription = "Telemetry Graph",
+                            tint = metricPalette.primary,
+                            modifier = Modifier.size(20.dp)
                         )
                     }
-                    Column {
+                    Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = "Telemetry Graph",
+                                color = textPrimary,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 16.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(7.dp))
+                                    .background(statusBg)
+                                    .border(1.dp, statusColor.copy(alpha = 0.45f), RoundedCornerShape(7.dp))
+                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                            ) {
+                                Text(
+                                    text = statusText,
+                                    color = statusColor,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 8.5.sp,
+                                    letterSpacing = 0.4.sp
+                                )
+                            }
+                        }
                         Text(
-                            text = "Historical Telemetry Graphs",
-                            color = p.textPrimary,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 14.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = "${filtered.size} in ${selectedRange.label} · $totalLoadedCount loaded · ${EnergyAnalyticsEvaluator.formatCoverageWindow(summary.oldestTimestampMs, summary.newestTimestampMs)}",
-                            color = p.textMuted,
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 9.sp,
+                            text = if (summary.newestTimestampMs != null) {
+                                "${filtered.size} pts · Last ${detailTimeFmt.format(Date(summary.newestTimestampMs))}"
+                            } else {
+                                "$totalLoadedCount loaded · Waiting for samples"
+                            },
+                            color = textMuted,
+                            style = TextStyle(fontFeatureSettings = "tnum"),
+                            fontSize = 10.sp,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
+
                 if (isLoadingHistory) {
                     CircularProgressIndicator(
-                        modifier = Modifier.size(16.dp),
+                        modifier = Modifier.size(18.dp),
                         strokeWidth = 2.dp,
-                        color = cyanBright
+                        color = teal
                     )
                 } else {
-                    IconButton(onClick = onRefreshHistory) {
+                    IconButton(
+                        onClick = onRefreshHistory,
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(subtleSurface)
+                    ) {
                         Icon(
                             imageVector = Icons.Rounded.Refresh,
                             contentDescription = "Refresh history",
-                            tint = cyanBright,
+                            tint = teal,
                             modifier = Modifier.size(18.dp)
                         )
                     }
                 }
             }
 
-            // Stale or Error Notices
-            if (!historyError.isNullOrBlank()) {
-                HistoryNoticeBanner(
-                    icon = Icons.Rounded.ErrorOutline,
-                    text = historyError,
-                    color = danger,
-                    isDark = isDark
-                )
-            } else if (summary.isStaleWindow && filtered.isNotEmpty()) {
-                HistoryNoticeBanner(
-                    icon = Icons.Rounded.Schedule,
-                    text = "History window is stale — latest stored point is ${detailTimeFmt.format(Date(summary.newestTimestampMs!!))}.",
-                    color = amber,
-                    isDark = isDark
-                )
-            }
-
-            // Metric Selector Rail
+            // Prominent Selected Metric & Latest Measured Reading
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(
+                        Brush.horizontalGradient(
+                            listOf(metricPalette.softBg, plotTopBg)
+                        )
+                    )
+                    .border(1.dp, metricPalette.border.copy(alpha = 0.7f), RoundedCornerShape(14.dp))
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                AnalyticsChartMetric.entries.forEach { metric ->
-                    val active = selectedMetric == metric
-                    Surface(
-                        onClick = { onSelectMetric(metric) },
-                        shape = RoundedCornerShape(10.dp),
-                        color = if (active) cyan.copy(alpha = if (isDark) 0.18f else 0.14f) else recessedBg,
-                        border = BorderStroke(1.dp, if (active) cyanBright else hairline),
-                        modifier = Modifier.heightIn(min = 38.dp)
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = selectedMetric.label.uppercase(Locale.US),
+                        color = metricPalette.primary,
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 10.sp,
+                        letterSpacing = 0.8.sp
+                    )
+                    val subtitleNote = when (selectedMetric) {
+                        AnalyticsChartMetric.VOLTAGE -> "Pack terminal voltage"
+                        AnalyticsChartMetric.CURRENT -> "+ Charging · − Discharging"
+                        AnalyticsChartMetric.POWER -> "+ Charge W · − Discharge W"
+                        AnalyticsChartMetric.TREND -> "Active flow vs idle intervals"
+                        AnalyticsChartMetric.CELLS -> "${visibleCells.size}/$cellCount cell series visible"
+                        AnalyticsChartMetric.DELTA -> "Max − Min cell spread"
+                        AnalyticsChartMetric.SOC -> "Battery state of charge"
+                        AnalyticsChartMetric.TEMPERATURE -> "Sensor history unavailable"
+                    }
+                    Text(
+                        text = subtitleNote,
+                        color = textSecondary,
+                        fontSize = 10.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                Column(horizontalAlignment = Alignment.End) {
+                    val latestFormatted = if (selectedMetric == AnalyticsChartMetric.TEMPERATURE || stats.latestVal == null) {
+                        "--"
+                    } else {
+                        formatNumberOnly(stats.latestVal, selectedMetric)
+                    }
+                    Row(
+                        verticalAlignment = Alignment.Bottom,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
                     ) {
                         Text(
-                            text = metric.label,
-                            color = if (active) cyanBright else p.textMuted,
-                            fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
-                            fontSize = 11.sp,
-                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 8.dp),
+                            text = latestFormatted,
+                            color = if (selectedMetric == AnalyticsChartMetric.TEMPERATURE) textMuted else textPrimary,
+                            style = TextStyle(fontFeatureSettings = "tnum"),
+                            fontWeight = FontWeight.ExtraBold,
+                            fontSize = 22.sp,
                             maxLines = 1
                         )
-                    }
-                }
-            }
-
-            // Time-Range Selector Row (1H, 6H, 24H, 7D, 30D)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                AnalyticsTimeRange.entries.forEach { range ->
-                    val active = selectedRange == range
-                    Surface(
-                        onClick = { onSelectRange(range) },
-                        shape = RoundedCornerShape(9.dp),
-                        color = if (active) emerald.copy(alpha = if (isDark) 0.18f else 0.14f) else Color.Transparent,
-                        border = BorderStroke(1.dp, if (active) emeraldBright else hairline),
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 36.dp)
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
+                        if (selectedMetric != AnalyticsChartMetric.TEMPERATURE) {
                             Text(
-                                text = range.label,
-                                color = if (active) emeraldBright else p.textMuted,
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
-                                fontSize = 10.sp,
-                                maxLines = 1
+                                text = selectedMetric.unit,
+                                color = metricPalette.primary,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.sp,
+                                modifier = Modifier.padding(bottom = 3.dp)
+                            )
+                        }
+                    }
+                    if (trendDelta != null &&
+                        selectedMetric != AnalyticsChartMetric.TEMPERATURE &&
+                        selectedMetric != AnalyticsChartMetric.TREND &&
+                        selectedMetric != AnalyticsChartMetric.CELLS
+                    ) {
+                        val trendIcon = when {
+                            trendDelta > 0.0005 -> Icons.Rounded.TrendingUp
+                            trendDelta < -0.0005 -> Icons.Rounded.TrendingDown
+                            else -> Icons.Rounded.TrendingFlat
+                        }
+                        val trendColor = when {
+                            trendDelta > 0.0005 -> emerald
+                            trendDelta < -0.0005 -> cyan
+                            else -> textMuted
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Icon(trendIcon, contentDescription = null, tint = trendColor, modifier = Modifier.size(12.dp))
+                            Text(
+                                text = "${if (trendDelta > 0) "+" else ""}${String.format(Locale.US, "%.${selectedMetric.decimals}f", trendDelta)} ${selectedMetric.unit}",
+                                color = trendColor,
+                                style = TextStyle(fontFeatureSettings = "tnum"),
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 9.5.sp
                             )
                         }
                     }
                 }
             }
 
-            // 30D Data Cap Disclosure (Honest reporting of Firestore page limit)
+            // Stale / Error Notices
+            if (!historyError.isNullOrBlank()) {
+                LightGraphBanner(
+                    icon = Icons.Rounded.ErrorOutline,
+                    text = historyError,
+                    color = danger,
+                    bg = Color(0xFFFEF2F2),
+                    border = Color(0xFFFCA5A5)
+                )
+            } else if (summary.isStaleWindow && filtered.isNotEmpty()) {
+                LightGraphBanner(
+                    icon = Icons.Rounded.Schedule,
+                    text = "Stale history window — newest record is from ${detailTimeFmt.format(Date(summary.newestTimestampMs!!))}.",
+                    color = Color(0xFFB45309),
+                    bg = Color(0xFFFFFBEB),
+                    border = Color(0xFFFCD34D)
+                )
+            }
+
+            // 2. Modern Segmented Metric Selector
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(13.dp))
+                    .background(subtleSurface)
+                    .border(1.dp, hairline, RoundedCornerShape(13.dp))
+                    .horizontalScroll(rememberScrollState())
+                    .padding(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                AnalyticsChartMetric.entries.forEach { metric ->
+                    val active = selectedMetric == metric
+                    val isTempUnavailable = metric == AnalyticsChartMetric.TEMPERATURE
+                    Surface(
+                        onClick = { onSelectMetric(metric) },
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (active) Color.White else Color.Transparent,
+                        shadowElevation = if (active) 2.dp else 0.dp,
+                        border = if (active) BorderStroke(1.dp, metricPalette.border) else null,
+                        modifier = Modifier.heightIn(min = 34.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                text = metric.label,
+                                color = when {
+                                    active -> metricPalette.primary
+                                    isTempUnavailable -> textMuted.copy(alpha = 0.7f)
+                                    else -> textSecondary
+                                },
+                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                fontSize = 11.sp,
+                                maxLines = 1
+                            )
+                            if (isTempUnavailable) {
+                                Text(
+                                    text = "N/A",
+                                    color = textMuted.copy(alpha = 0.65f),
+                                    fontSize = 7.5.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Time-Range Selector (1H, 6H, 24H, 7D, 30D) + Optional Zoom Controls
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(subtleSurface)
+                        .border(1.dp, hairline, RoundedCornerShape(12.dp))
+                        .padding(3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    AnalyticsTimeRange.entries.forEach { range ->
+                        val active = selectedRange == range
+                        Surface(
+                            onClick = { onSelectRange(range) },
+                            shape = RoundedCornerShape(9.dp),
+                            color = if (active) emerald else Color.Transparent,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 32.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text(
+                                    text = range.label,
+                                    color = if (active) Color.White else textSecondary,
+                                    fontWeight = if (active) FontWeight.Bold else FontWeight.SemiBold,
+                                    fontSize = 10.sp,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             if (selectedRange == AnalyticsTimeRange.D30 || selectedRange == AnalyticsTimeRange.D7) {
                 Text(
-                    text = "Shows stored records returned by cloud history (up to 60 recent Firestore docs plus in-session live stream).",
-                    color = p.textMuted,
+                    text = "Displays stored cloud history (up to 60 recent Firestore records plus in-session live stream).",
+                    color = textMuted,
                     fontSize = 9.sp
                 )
             }
 
-            // Cell Series Toggle Chips when Cells metric is active
+            // Cell Series Multi-Series Toggle Chips
             if (selectedMetric == AnalyticsChartMetric.CELLS) {
                 Row(
                     modifier = Modifier
@@ -375,18 +679,29 @@ private fun ProfessionalHistoryGraphCard(
                                 val next = if (hidden) hiddenCells - cellNum else hiddenCells + cellNum
                                 onUpdateHiddenCells(next)
                             },
-                            shape = RoundedCornerShape(7.dp),
-                            color = if (hidden) Color.Transparent else color.copy(alpha = 0.16f),
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (hidden) subtleSurface else color.copy(alpha = 0.14f),
                             border = BorderStroke(1.dp, if (hidden) hairline else color)
                         ) {
-                            Text(
-                                text = "C$cellNum",
+                            Row(
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
-                                color = if (hidden) p.textMuted else color,
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 10.sp
-                            )
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(if (hidden) textMuted.copy(alpha = 0.4f) else color)
+                                )
+                                Text(
+                                    text = "C$cellNum",
+                                    color = if (hidden) textMuted else textPrimary,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 9.5.sp
+                                )
+                            }
                         }
                     }
                     if (hiddenCells.isNotEmpty()) {
@@ -394,234 +709,391 @@ private fun ProfessionalHistoryGraphCard(
                             onClick = { onUpdateHiddenCells(emptySet()) },
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
                         ) {
-                            Text("Show All", fontSize = 10.sp, color = cyanBright)
+                            Text("Show All", fontSize = 10.sp, color = teal, fontWeight = FontWeight.Bold)
                         }
                     }
                 }
             }
 
-            // Chart Content Area
+            // 4. Main Chart Surface / Unavailable / Empty States
             when {
                 selectedMetric == AnalyticsChartMetric.TEMPERATURE -> {
                     EmptyOrUnavailableChartBox(
-                        recessedBg = recessedBg,
+                        recessedBg = plotTopBg,
                         hairline = hairline,
                         icon = Icons.Rounded.DeviceThermostat,
                         iconColor = amber,
                         title = "Temperature History Unavailable",
-                        subtitle = "Stored historical samples currently record SOC, voltage, current, power, spread, and cell voltages only. Live probe temperatures are shown on Overview and Cells."
+                        subtitle = "Stored historical samples record SOC, voltage, current, power, spread, and individual cell voltages only. Live probe temperatures appear on Overview and Cells."
                     )
                 }
 
                 filtered.size < 2 -> {
                     EmptyOrUnavailableChartBox(
-                        recessedBg = recessedBg,
+                        recessedBg = plotTopBg,
                         hairline = hairline,
                         icon = Icons.Rounded.Info,
-                        iconColor = cyanBright,
+                        iconColor = teal,
                         title = when {
-                            isLoadingHistory -> "Loading genuine cloud history..."
+                            isLoadingHistory -> "Loading genuine JK BMS history..."
                             filtered.isEmpty() -> "No genuine BMS history in ${selectedRange.label}"
                             else -> "1 genuine sample received — awaiting next packet"
                         },
-                        subtitle = "Charts plot strictly real JK BMS frames with zero fabricated or interpolated points."
+                        subtitle = "Charts plot strictly real JK BMS telemetry with zero fabricated or interpolated points."
                     )
                 }
 
                 else -> {
-                    val chartColors = when (selectedMetric) {
-                        AnalyticsChartMetric.SOC -> emeraldBright
-                        AnalyticsChartMetric.VOLTAGE -> cyanBright
-                        AnalyticsChartMetric.CURRENT -> emeraldBright
-                        AnalyticsChartMetric.POWER -> cyanBright
-                        AnalyticsChartMetric.TREND -> emeraldBright
-                        AnalyticsChartMetric.DELTA -> amber
-                        AnalyticsChartMetric.CELLS -> cyanBright
-                        AnalyticsChartMetric.TEMPERATURE -> amber
+                    // 5. Advanced 4-Card Statistics Panel (MIN / AVG / MAX / LATEST)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        GraphStatCard(
+                            modifier = Modifier.weight(1f),
+                            label = "MIN",
+                            value = if (stats.validCount > 0) formatNumberOnly(stats.minVal, selectedMetric) else "--",
+                            unit = selectedMetric.unit,
+                            accent = cyan
+                        )
+                        GraphStatCard(
+                            modifier = Modifier.weight(1f),
+                            label = "AVG",
+                            value = if (stats.validCount > 0) formatNumberOnly(stats.avgVal, selectedMetric) else "--",
+                            unit = selectedMetric.unit,
+                            accent = teal
+                        )
+                        GraphStatCard(
+                            modifier = Modifier.weight(1f),
+                            label = "MAX",
+                            value = if (stats.validCount > 0) formatNumberOnly(stats.maxVal, selectedMetric) else "--",
+                            unit = selectedMetric.unit,
+                            accent = amber
+                        )
+                        GraphStatCard(
+                            modifier = Modifier.weight(1f),
+                            label = "LATEST",
+                            value = stats.latestVal?.let { formatNumberOnly(it, selectedMetric) } ?: "--",
+                            unit = selectedMetric.unit,
+                            accent = metricPalette.primary
+                        )
                     }
 
-                    val stats = remember(filtered, selectedMetric, visibleCells) {
-                        val values = ArrayList<Double>()
-                        if (selectedMetric == AnalyticsChartMetric.CELLS) {
-                            filtered.forEach { s ->
-                                visibleCells.forEach { cn ->
-                                    s.cellVoltagesV.getOrNull(cn - 1)?.takeIf { it.isFinite() && it > 0.0 }?.let { values.add(it) }
-                                }
+                    // Compact Zoom / Pan / Reset Toolbar
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            if (gapCount > 0) {
+                                Text(
+                                    text = "$gapCount gap${if (gapCount == 1) "" else "s"}",
+                                    color = amber,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 9.5.sp
+                                )
                             }
-                        } else {
-                            filtered.forEach { s ->
-                                EnergyAnalyticsEvaluator.readMetricValue(s, selectedMetric)?.let { values.add(it) }
+                            if (selectedMetric == AnalyticsChartMetric.VOLTAGE && stats.validCount >= 2) {
+                                val sagV = stats.maxVal - stats.minVal
+                                Text(
+                                    text = String.format(Locale.US, "Δ %.2f V", sagV),
+                                    color = textSecondary,
+                                    style = TextStyle(fontFeatureSettings = "tnum"),
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 9.5.sp
+                                )
+                            }
+                            if (zoomFactor > 1.01f) {
+                                Text(
+                                    text = "${zoomFactor.roundToInt()}× zoom",
+                                    color = teal,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 9.5.sp
+                                )
                             }
                         }
-                        if (values.isEmpty()) {
-                            Triple(0.0, 1.0, 0.0)
-                        } else {
-                            Triple(values.minOrNull() ?: 0.0, values.maxOrNull() ?: 1.0, values.average())
+
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (zoomFactor > 1.01f) {
+                                ChartToolIconBtn(
+                                    icon = Icons.Rounded.ChevronLeft,
+                                    desc = "Pan earlier",
+                                    enabled = panOffsetFraction > 0.01f,
+                                    onClick = { panOffsetFraction = (panOffsetFraction - 0.25f).coerceAtLeast(0f) }
+                                )
+                                ChartToolIconBtn(
+                                    icon = Icons.Rounded.ChevronRight,
+                                    desc = "Pan later",
+                                    enabled = panOffsetFraction < 0.99f,
+                                    onClick = { panOffsetFraction = (panOffsetFraction + 0.25f).coerceAtMost(1f) }
+                                )
+                            }
+                            ChartToolIconBtn(
+                                icon = Icons.Rounded.ZoomOut,
+                                desc = "Zoom out",
+                                enabled = zoomFactor > 1.01f,
+                                onClick = {
+                                    zoomFactor = (zoomFactor / 2f).coerceAtLeast(1f)
+                                    if (zoomFactor <= 1.01f) panOffsetFraction = 0f
+                                }
+                            )
+                            ChartToolIconBtn(
+                                icon = Icons.Rounded.ZoomIn,
+                                desc = "Zoom in",
+                                enabled = zoomFactor < 4f && filtered.size >= 4,
+                                onClick = {
+                                    zoomFactor = (zoomFactor * 2f).coerceAtMost(4f)
+                                    panOffsetFraction = 1f
+                                }
+                            )
+                            if (zoomFactor > 1.01f || selectedIdx != null) {
+                                ChartToolIconBtn(
+                                    icon = Icons.Rounded.RestartAlt,
+                                    desc = "Reset view",
+                                    enabled = true,
+                                    onClick = {
+                                        zoomFactor = 1f
+                                        panOffsetFraction = 0f
+                                        selectedIdx = null
+                                    }
+                                )
+                            }
                         }
                     }
-                    val (minVal, maxVal, avgVal) = stats
 
                     val minSpan = when (selectedMetric) {
                         AnalyticsChartMetric.SOC -> 2.0
                         AnalyticsChartMetric.CELLS -> 0.02
                         AnalyticsChartMetric.DELTA -> 5.0
-                        else -> 0.1
+                        AnalyticsChartMetric.VOLTAGE -> 0.2
+                        else -> 1.0
                     }
-                    val rawSpan = max(minSpan, maxVal - minVal)
-                    val dMin = if (selectedMetric == AnalyticsChartMetric.TREND) min(0.0, minVal - rawSpan * 0.1) else minVal - rawSpan * 0.12
-                    val dMax = if (selectedMetric == AnalyticsChartMetric.TREND) max(0.0, maxVal + rawSpan * 0.1) else maxVal + rawSpan * 0.12
+                    val rawSpan = max(minSpan, stats.maxVal - stats.minVal)
+                    val crossesZero = selectedMetric == AnalyticsChartMetric.CURRENT ||
+                        selectedMetric == AnalyticsChartMetric.POWER ||
+                        selectedMetric == AnalyticsChartMetric.TREND
+                    val dMin = if (crossesZero) min(0.0, stats.minVal - rawSpan * 0.12) else stats.minVal - rawSpan * 0.14
+                    val dMax = if (crossesZero) max(0.0, stats.maxVal + rawSpan * 0.12) else stats.maxVal + rawSpan * 0.14
                     val dSpan = max(0.0001, dMax - dMin)
 
-                    val minTs = filtered.first().timestampMs
-                    val maxTs = filtered.last().timestampMs
+                    val minTs = visibleWindow.first().timestampMs
+                    val maxTs = visibleWindow.last().timestampMs
                     val midTs = minTs + (maxTs - minTs) / 2L
                     val tsSpan = max(1L, maxTs - minTs)
 
-                    // Compact Min / Avg / Max Stats Strip
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(recessedBg)
-                            .border(1.dp, hairline, RoundedCornerShape(10.dp))
-                            .padding(horizontal = 10.dp, vertical = 7.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(
-                            text = "MIN ${EnergyAnalyticsEvaluator.formatMetricValue(minVal, selectedMetric)}",
-                            color = p.textMuted,
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 10.sp
-                        )
-                        Text(
-                            text = "AVG ${EnergyAnalyticsEvaluator.formatMetricValue(avgVal, selectedMetric)}",
-                            color = chartColors,
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 10.sp
-                        )
-                        Text(
-                            text = "MAX ${EnergyAnalyticsEvaluator.formatMetricValue(maxVal, selectedMetric)}",
-                            color = p.textMuted,
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 10.sp
-                        )
-                    }
-
-                    // Interactive Chart Row (Y-Axis + Canvas with Tap & Horizontal Drag)
+                    // Interactive Chart Row (Y-Axis + Canvas + Smart Floating Tooltip)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        // Crisp 5-tick Y-axis with clean spacing
                         Column(
                             modifier = Modifier
-                                .width(46.dp)
-                                .height(190.dp),
+                                .width(44.dp)
+                                .height(216.dp),
                             verticalArrangement = Arrangement.SpaceBetween,
                             horizontalAlignment = Alignment.End
                         ) {
-                            Text(
-                                text = EnergyAnalyticsEvaluator.formatAxisLabel(dMax, selectedMetric),
-                                color = p.textMuted,
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 9.sp
-                            )
-                            Text(
-                                text = EnergyAnalyticsEvaluator.formatAxisLabel((dMin + dMax) / 2.0, selectedMetric),
-                                color = p.textMuted,
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 9.sp
-                            )
-                            Text(
-                                text = EnergyAnalyticsEvaluator.formatAxisLabel(dMin, selectedMetric),
-                                color = p.textMuted,
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 9.sp
-                            )
+                            listOf(1.0, 0.75, 0.5, 0.25, 0.0).forEach { frac ->
+                                Text(
+                                    text = EnergyAnalyticsEvaluator.formatAxisLabel(dMin + dSpan * frac, selectedMetric),
+                                    color = textMuted,
+                                    style = TextStyle(fontFeatureSettings = "tnum"),
+                                    fontSize = 8.8.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1
+                                )
+                            }
                         }
 
                         Spacer(modifier = Modifier.width(6.dp))
 
-                        Canvas(
+                        BoxWithConstraints(
                             modifier = Modifier
                                 .weight(1f)
-                                .height(190.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(if (isDark) Color(0xFF04080E) else recessedBg)
-                                .border(1.dp, hairline, RoundedCornerShape(12.dp))
-                                .pointerInput(filtered) {
-                                    detectTapGestures { offset ->
-                                        if (size.width <= 0) return@detectTapGestures
-                                        val ratio = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
-                                        selectedIdx = EnergyAnalyticsEvaluator.findClosestSampleIndex(filtered, ratio)
-                                    }
-                                }
-                                .pointerInput(filtered) {
-                                    detectHorizontalDragGestures { change, _ ->
-                                        change.consume()
-                                        if (size.width <= 0) return@detectHorizontalDragGestures
-                                        val ratio = (change.position.x / size.width.toFloat()).coerceIn(0f, 1f)
-                                        selectedIdx = EnergyAnalyticsEvaluator.findClosestSampleIndex(filtered, ratio)
-                                    }
-                                }
-                        ) {
-                            val pad = 12.dp.toPx()
-                            val w = (size.width - pad * 2f).coerceAtLeast(1f)
-                            val h = (size.height - pad * 2f).coerceAtLeast(1f)
-
-                            // Horizontal dashed gridlines
-                            val dash = PathEffect.dashPathEffect(floatArrayOf(6f, 6f), 0f)
-                            for (step in 0..4) {
-                                val y = pad + (step / 4f) * h
-                                drawLine(
-                                    color = hairline.copy(alpha = if (step % 2 == 0) 0.9f else 0.45f),
-                                    start = Offset(pad, y),
-                                    end = Offset(pad + w, y),
-                                    strokeWidth = 1f,
-                                    pathEffect = dash
-                                )
-                            }
-
-                            when (selectedMetric) {
-                                AnalyticsChartMetric.TREND -> {
-                                    // Zero baseline for charge (+) vs discharge (-) bars
-                                    val zeroY = pad + h - (((0.0 - dMin) / dSpan).toFloat().coerceIn(0f, 1f) * h)
-                                    drawLine(
-                                        color = p.textMuted.copy(alpha = 0.55f),
-                                        start = Offset(pad, zeroY),
-                                        end = Offset(pad + w, zeroY),
-                                        strokeWidth = 1.5f
+                                .height(216.dp)
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(
+                                    Brush.verticalGradient(
+                                        listOf(plotTopBg, plotBottomBg)
                                     )
-                                    val barW = (w / filtered.size.toFloat() * 0.72f).coerceIn(2f, 10.dp.toPx())
-                                    filtered.forEach { s ->
-                                        val pw = s.packPowerW
-                                        if (!pw.isFinite()) return@forEach
-                                        val x = pad + ((s.timestampMs - minTs).toFloat() / tsSpan.toFloat()) * w
-                                        val y = pad + h - (((pw - dMin) / dSpan).toFloat().coerceIn(0f, 1f) * h)
-                                        val color = when {
-                                            s.packCurrentA > EnergyAnalyticsEvaluator.CURRENT_ACTIVE_DEADBAND_A -> emeraldBright
-                                            s.packCurrentA < -EnergyAnalyticsEvaluator.CURRENT_ACTIVE_DEADBAND_A -> cyanBright
-                                            else -> p.textMuted.copy(alpha = 0.5f)
+                                )
+                                .border(1.dp, hairline, RoundedCornerShape(16.dp))
+                        ) {
+                            val plotWidthPx = with(LocalDensity.current) { maxWidth.toPx() }
+                            val padDp = 12.dp
+
+                            Canvas(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .pointerInput(visibleWindow) {
+                                        detectTapGestures { offset ->
+                                            if (size.width <= 0) return@detectTapGestures
+                                            val ratio = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
+                                            val nextIdx = EnergyAnalyticsEvaluator.findClosestSampleIndex(visibleWindow, ratio)
+                                            selectedIdx = if (selectedIdx == nextIdx && !isDragging) null else nextIdx
                                         }
-                                        drawLine(
-                                            color = color.copy(alpha = 0.85f),
-                                            start = Offset(x, zeroY),
-                                            end = Offset(x, y),
-                                            strokeWidth = barW,
-                                            cap = StrokeCap.Round
+                                    }
+                                    .pointerInput(visibleWindow) {
+                                        detectHorizontalDragGestures(
+                                            onDragStart = { offset ->
+                                                isDragging = true
+                                                if (size.width > 0) {
+                                                    val ratio = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
+                                                    selectedIdx = EnergyAnalyticsEvaluator.findClosestSampleIndex(visibleWindow, ratio)
+                                                }
+                                            },
+                                            onDragEnd = {
+                                                isDragging = false
+                                                selectedIdx = null
+                                            },
+                                            onDragCancel = {
+                                                isDragging = false
+                                                selectedIdx = null
+                                            },
+                                            onHorizontalDrag = { change, _ ->
+                                                change.consume()
+                                                if (size.width <= 0) return@detectHorizontalDragGestures
+                                                val ratio = (change.position.x / size.width.toFloat()).coerceIn(0f, 1f)
+                                                selectedIdx = EnergyAnalyticsEvaluator.findClosestSampleIndex(visibleWindow, ratio)
+                                            }
                                         )
                                     }
+                            ) {
+                                val pad = padDp.toPx()
+                                val w = (size.width - pad * 2f).coerceAtLeast(1f)
+                                val h = (size.height - pad * 2f).coerceAtLeast(1f)
+                                val dash = PathEffect.dashPathEffect(floatArrayOf(6f, 6f), 0f)
+
+                                // 5 subtle horizontal gridlines
+                                for (step in 0..4) {
+                                    val y = pad + (step / 4f) * h
+                                    drawLine(
+                                        color = gridLine,
+                                        start = Offset(pad, y),
+                                        end = Offset(pad + w, y),
+                                        strokeWidth = if (step % 2 == 0) 1.2f else 0.9f,
+                                        pathEffect = if (step == 4) null else dash
+                                    )
                                 }
 
-                                AnalyticsChartMetric.CELLS -> {
-                                    visibleCells.forEach { cellNum ->
-                                        val seriesColor = GigaPowerThemes.cellSeriesColors[(cellNum - 1) % GigaPowerThemes.cellSeriesColors.size]
+                                // Subtle vertical shading across communication gaps in the visible window
+                                for (i in 1 until visibleWindow.size) {
+                                    val prev = visibleWindow[i - 1]
+                                    val curr = visibleWindow[i]
+                                    if (EnergyAnalyticsEvaluator.hasGapBetween(prev.timestampMs, curr.timestampMs, selectedRange)) {
+                                        val x1 = pad + ((prev.timestampMs - minTs).toFloat() / tsSpan.toFloat()) * w
+                                        val x2 = pad + ((curr.timestampMs - minTs).toFloat() / tsSpan.toFloat()) * w
+                                        if (x2 > x1) {
+                                            drawRect(
+                                                color = Color(0x1494A3B8),
+                                                topLeft = Offset(x1, pad),
+                                                size = Size(x2 - x1, h)
+                                            )
+                                        }
+                                    }
+                                }
+
+                                // Subtle dashed average reference line for non-multi-series metrics
+                                if (selectedMetric != AnalyticsChartMetric.CELLS &&
+                                    selectedMetric != AnalyticsChartMetric.TREND &&
+                                    stats.validCount >= 2
+                                ) {
+                                    val avgY = pad + h - (((stats.avgVal - dMin) / dSpan).toFloat().coerceIn(0f, 1f) * h)
+                                    drawLine(
+                                        color = teal.copy(alpha = 0.35f),
+                                        start = Offset(pad, avgY),
+                                        end = Offset(pad + w, avgY),
+                                        strokeWidth = 1.1f,
+                                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 5f), 0f)
+                                    )
+                                }
+
+                                // Zero baseline for Current, Power & Flow
+                                val zeroY = pad + h - (((0.0 - dMin) / dSpan).toFloat().coerceIn(0f, 1f) * h)
+                                if (crossesZero) {
+                                    drawLine(
+                                        color = Color(0xFF94A3B8),
+                                        start = Offset(pad, zeroY),
+                                        end = Offset(pad + w, zeroY),
+                                        strokeWidth = 1.3f
+                                    )
+                                }
+
+                                when (selectedMetric) {
+                                    AnalyticsChartMetric.TREND -> {
+                                        val barW = (w / renderSamples.size.toFloat() * 0.72f).coerceIn(2.5f, 10.dp.toPx())
+                                        renderSamples.forEach { s ->
+                                            val pw = s.packPowerW
+                                            if (!pw.isFinite()) return@forEach
+                                            val x = pad + ((s.timestampMs - minTs).toFloat() / tsSpan.toFloat()) * w
+                                            val y = pad + h - (((pw - dMin) / dSpan).toFloat().coerceIn(0f, 1f) * h)
+                                            val color = when {
+                                                s.packCurrentA > EnergyAnalyticsEvaluator.CURRENT_ACTIVE_DEADBAND_A -> emeraldBright
+                                                s.packCurrentA < -EnergyAnalyticsEvaluator.CURRENT_ACTIVE_DEADBAND_A -> cyanBright
+                                                else -> Color(0xFF94A3B8)
+                                            }
+                                            drawLine(
+                                                color = color.copy(alpha = 0.9f),
+                                                start = Offset(x, zeroY),
+                                                end = Offset(x, y),
+                                                strokeWidth = barW,
+                                                cap = StrokeCap.Round
+                                            )
+                                        }
+                                    }
+
+                                    AnalyticsChartMetric.CELLS -> {
+                                        visibleCells.forEach { cellNum ->
+                                            val seriesColor = GigaPowerThemes.cellSeriesColors[(cellNum - 1) % GigaPowerThemes.cellSeriesColors.size]
+                                            val segments = ArrayList<MutableList<Offset>>()
+                                            var currentSeg = mutableListOf<Offset>()
+                                            var prevTs: Long? = null
+                                            renderSamples.forEach { s ->
+                                                val v = s.cellVoltagesV.getOrNull(cellNum - 1)
+                                                if (v == null || !v.isFinite() || v <= 0.0) return@forEach
+                                                if (prevTs != null && EnergyAnalyticsEvaluator.hasGapBetween(prevTs!!, s.timestampMs, selectedRange)) {
+                                                    if (currentSeg.isNotEmpty()) segments.add(currentSeg)
+                                                    currentSeg = mutableListOf()
+                                                }
+                                                val x = pad + ((s.timestampMs - minTs).toFloat() / tsSpan.toFloat()) * w
+                                                val y = pad + h - (((v - dMin) / dSpan).toFloat().coerceIn(0f, 1f) * h)
+                                                currentSeg.add(Offset(x, y))
+                                                prevTs = s.timestampMs
+                                            }
+                                            if (currentSeg.isNotEmpty()) segments.add(currentSeg)
+
+                                            segments.forEach { seg ->
+                                                if (seg.size >= 2) {
+                                                    drawPath(
+                                                        path = buildSmoothAnalyticsPath(seg),
+                                                        color = seriesColor,
+                                                        style = Stroke(width = 2.2f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                                                    )
+                                                } else if (seg.size == 1) {
+                                                    drawCircle(color = seriesColor, radius = 2.8f, center = seg[0])
+                                                }
+                                            }
+                                            segments.lastOrNull()?.lastOrNull()?.let { endPt ->
+                                                drawCircle(color = Color.White, radius = 4.2f, center = endPt)
+                                                drawCircle(color = seriesColor, radius = 2.8f, center = endPt)
+                                            }
+                                        }
+                                    }
+
+                                    else -> {
                                         val segments = ArrayList<MutableList<Offset>>()
                                         var currentSeg = mutableListOf<Offset>()
                                         var prevTs: Long? = null
-                                        filtered.forEach { s ->
-                                            val v = s.cellVoltagesV.getOrNull(cellNum - 1)
-                                            if (v == null || !v.isFinite() || v <= 0.0) return@forEach
+                                        renderSamples.forEach { s ->
+                                            val v = EnergyAnalyticsEvaluator.readMetricValue(s, selectedMetric) ?: return@forEach
                                             if (prevTs != null && EnergyAnalyticsEvaluator.hasGapBetween(prevTs!!, s.timestampMs, selectedRange)) {
                                                 if (currentSeg.isNotEmpty()) segments.add(currentSeg)
                                                 currentSeg = mutableListOf()
@@ -633,182 +1105,449 @@ private fun ProfessionalHistoryGraphCard(
                                         }
                                         if (currentSeg.isNotEmpty()) segments.add(currentSeg)
 
+                                        val baseAnchorY = if (crossesZero) zeroY else pad + h
                                         segments.forEach { seg ->
                                             if (seg.size >= 2) {
+                                                val linePath = buildSmoothAnalyticsPath(seg)
+                                                val areaPath = Path().apply {
+                                                    addPath(linePath)
+                                                    lineTo(seg.last().x, baseAnchorY)
+                                                    lineTo(seg.first().x, baseAnchorY)
+                                                    close()
+                                                }
                                                 drawPath(
-                                                    path = buildSmoothAnalyticsPath(seg),
-                                                    color = seriesColor,
-                                                    style = Stroke(width = 2.2f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                                                    path = areaPath,
+                                                    brush = Brush.verticalGradient(
+                                                        colors = listOf(
+                                                            metricPalette.primary.copy(alpha = 0.22f),
+                                                            metricPalette.primary.copy(alpha = 0.05f),
+                                                            Color.Transparent
+                                                        ),
+                                                        startY = pad,
+                                                        endY = pad + h
+                                                    )
+                                                )
+                                                drawPath(
+                                                    path = linePath,
+                                                    color = metricPalette.primary,
+                                                    style = Stroke(width = 2.6.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
                                                 )
                                             } else if (seg.size == 1) {
-                                                drawCircle(color = seriesColor, radius = 2.6f, center = seg[0])
+                                                drawCircle(color = metricPalette.primary, radius = 3.2f, center = seg[0])
                                             }
+                                        }
+
+                                        // Peak (MAX) & Minimum (MIN) markers on actual samples
+                                        stats.maxIndex?.let { idx ->
+                                            val s = visibleWindow.getOrNull(idx) ?: return@let
+                                            val v = EnergyAnalyticsEvaluator.readMetricValue(s, selectedMetric) ?: return@let
+                                            val x = pad + ((s.timestampMs - minTs).toFloat() / tsSpan.toFloat()) * w
+                                            val y = pad + h - (((v - dMin) / dSpan).toFloat().coerceIn(0f, 1f) * h)
+                                            drawCircle(color = Color.White, radius = 5.dp.toPx(), center = Offset(x, y))
+                                            drawCircle(color = amber, radius = 3.dp.toPx(), center = Offset(x, y))
+                                        }
+                                        stats.minIndex?.let { idx ->
+                                            if (idx != stats.maxIndex) {
+                                                val s = visibleWindow.getOrNull(idx) ?: return@let
+                                                val v = EnergyAnalyticsEvaluator.readMetricValue(s, selectedMetric) ?: return@let
+                                                val x = pad + ((s.timestampMs - minTs).toFloat() / tsSpan.toFloat()) * w
+                                                val y = pad + h - (((v - dMin) / dSpan).toFloat().coerceIn(0f, 1f) * h)
+                                                drawCircle(color = Color.White, radius = 5.dp.toPx(), center = Offset(x, y))
+                                                drawCircle(color = cyan, radius = 3.dp.toPx(), center = Offset(x, y))
+                                            }
+                                        }
+
+                                        // Prominent latest-value marker
+                                        stats.latestIndex?.let { idx ->
+                                            val s = visibleWindow.getOrNull(idx) ?: return@let
+                                            val v = EnergyAnalyticsEvaluator.readMetricValue(s, selectedMetric) ?: return@let
+                                            val x = pad + ((s.timestampMs - minTs).toFloat() / tsSpan.toFloat()) * w
+                                            val y = pad + h - (((v - dMin) / dSpan).toFloat().coerceIn(0f, 1f) * h)
+                                            drawCircle(color = metricPalette.primary.copy(alpha = 0.25f), radius = 8.dp.toPx(), center = Offset(x, y))
+                                            drawCircle(color = Color.White, radius = 4.6.dp.toPx(), center = Offset(x, y))
+                                            drawCircle(color = metricPalette.primary, radius = 3.dp.toPx(), center = Offset(x, y))
                                         }
                                     }
                                 }
 
-                                else -> {
-                                    val segments = ArrayList<MutableList<Offset>>()
-                                    var currentSeg = mutableListOf<Offset>()
-                                    var prevTs: Long? = null
-                                    filtered.forEach { s ->
-                                        val v = EnergyAnalyticsEvaluator.readMetricValue(s, selectedMetric) ?: return@forEach
-                                        if (prevTs != null && EnergyAnalyticsEvaluator.hasGapBetween(prevTs!!, s.timestampMs, selectedRange)) {
-                                            if (currentSeg.isNotEmpty()) segments.add(currentSeg)
-                                            currentSeg = mutableListOf()
-                                        }
-                                        val x = pad + ((s.timestampMs - minTs).toFloat() / tsSpan.toFloat()) * w
-                                        val y = pad + h - (((v - dMin) / dSpan).toFloat().coerceIn(0f, 1f) * h)
-                                        currentSeg.add(Offset(x, y))
-                                        prevTs = s.timestampMs
-                                    }
-                                    if (currentSeg.isNotEmpty()) segments.add(currentSeg)
-
-                                    segments.forEach { seg ->
-                                        if (seg.size >= 2) {
-                                            val linePath = buildSmoothAnalyticsPath(seg)
-                                            val areaPath = Path().apply {
-                                                addPath(linePath)
-                                                lineTo(seg.last().x, pad + h)
-                                                lineTo(seg.first().x, pad + h)
-                                                close()
+                                // Interactive vertical inspection guide & selected marker
+                                val sIdx = selectedIdx
+                                if (sIdx != null && sIdx in visibleWindow.indices) {
+                                    val sample = visibleWindow[sIdx]
+                                    val x = pad + ((sample.timestampMs - minTs).toFloat() / tsSpan.toFloat()) * w
+                                    drawLine(
+                                        color = textPrimary.copy(alpha = 0.55f),
+                                        start = Offset(x, pad),
+                                        end = Offset(x, pad + h),
+                                        strokeWidth = 1.4f,
+                                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(4f, 4f), 0f)
+                                    )
+                                    if (selectedMetric == AnalyticsChartMetric.CELLS) {
+                                        visibleCells.forEach { cn ->
+                                            val color = GigaPowerThemes.cellSeriesColors[(cn - 1) % GigaPowerThemes.cellSeriesColors.size]
+                                            sample.cellVoltagesV.getOrNull(cn - 1)?.takeIf { it.isFinite() && it > 0.0 }?.let { v ->
+                                                val y = pad + h - (((v - dMin) / dSpan).toFloat().coerceIn(0f, 1f) * h)
+                                                drawCircle(color = Color.White, radius = 4.8.dp.toPx(), center = Offset(x, y))
+                                                drawCircle(color = color, radius = 3.dp.toPx(), center = Offset(x, y))
                                             }
-                                            drawPath(
-                                                path = areaPath,
-                                                brush = Brush.verticalGradient(
-                                                    colors = listOf(
-                                                        chartColors.copy(alpha = 0.28f),
-                                                        chartColors.copy(alpha = 0.04f),
-                                                        Color.Transparent
-                                                    ),
-                                                    startY = pad,
-                                                    endY = pad + h
-                                                )
-                                            )
-                                            drawPath(
-                                                path = linePath,
-                                                color = chartColors,
-                                                style = Stroke(width = 2.8f, cap = StrokeCap.Round, join = StrokeJoin.Round)
-                                            )
-                                        } else if (seg.size == 1) {
-                                            drawCircle(color = chartColors, radius = 3.2f, center = seg[0])
+                                        }
+                                    } else {
+                                        EnergyAnalyticsEvaluator.readMetricValue(sample, selectedMetric)?.let { v ->
+                                            val y = pad + h - (((v - dMin) / dSpan).toFloat().coerceIn(0f, 1f) * h)
+                                            drawCircle(color = metricPalette.primary.copy(alpha = 0.28f), radius = 10.dp.toPx(), center = Offset(x, y))
+                                            drawCircle(color = Color.White, radius = 5.5.dp.toPx(), center = Offset(x, y))
+                                            drawCircle(color = metricPalette.primary, radius = 3.6.dp.toPx(), center = Offset(x, y))
                                         }
                                     }
                                 }
                             }
 
-                            // Interactive Crosshair & Selected Point Marker
+                            // Smart non-clipping floating tooltip overlay
                             val sIdx = selectedIdx
-                            if (sIdx != null && sIdx in filtered.indices) {
-                                val sample = filtered[sIdx]
-                                val x = pad + ((sample.timestampMs - minTs).toFloat() / tsSpan.toFloat()) * w
-                                drawLine(
-                                    color = p.textPrimary.copy(alpha = 0.65f),
-                                    start = Offset(x, pad),
-                                    end = Offset(x, pad + h),
-                                    strokeWidth = 1.4f,
-                                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(4f, 4f), 0f)
-                                )
-                                if (selectedMetric != AnalyticsChartMetric.CELLS) {
-                                    EnergyAnalyticsEvaluator.readMetricValue(sample, selectedMetric)?.let { v ->
-                                        val y = pad + h - (((v - dMin) / dSpan).toFloat().coerceIn(0f, 1f) * h)
-                                        drawCircle(color = chartColors.copy(alpha = 0.32f), radius = 9.5f, center = Offset(x, y))
-                                        drawCircle(color = chartColors, radius = 4.8f, center = Offset(x, y))
-                                        drawCircle(color = Color.White, radius = 2.0f, center = Offset(x, y))
+                            AnimatedVisibility(
+                                visible = sIdx != null && sIdx in visibleWindow.indices,
+                                enter = fadeIn(),
+                                exit = fadeOut()
+                            ) {
+                                val sample = if (sIdx != null && sIdx in visibleWindow.indices) visibleWindow[sIdx] else return@AnimatedVisibility
+                                val padPx = with(LocalDensity.current) { padDp.toPx() }
+                                val innerW = (plotWidthPx - padPx * 2f).coerceAtLeast(1f)
+                                val sampleX = padPx + ((sample.timestampMs - minTs).toFloat() / tsSpan.toFloat()) * innerW
+                                val tooltipW = with(LocalDensity.current) { 156.dp.toPx() }
+                                val rawLeft = if (sampleX + 10f + tooltipW > plotWidthPx - 6f) {
+                                    sampleX - tooltipW - 10f
+                                } else {
+                                    sampleX + 10f
+                                }
+                                val clampedX = rawLeft.coerceIn(6f, (plotWidthPx - tooltipW - 6f).coerceAtLeast(6f))
+
+                                Box(
+                                    modifier = Modifier
+                                        .offset { IntOffset(clampedX.roundToInt(), 10) }
+                                        .width(156.dp)
+                                        .shadow(4.dp, RoundedCornerShape(12.dp))
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(Color(0xF7FFFFFF))
+                                        .border(1.2.dp, metricPalette.border, RoundedCornerShape(12.dp))
+                                        .padding(horizontal = 9.dp, vertical = 7.dp)
+                                ) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = detailTimeFmt.format(Date(sample.timestampMs)),
+                                                color = textMuted,
+                                                style = TextStyle(fontFeatureSettings = "tnum"),
+                                                fontSize = 8.5.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            if (!isDragging) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Close,
+                                                    contentDescription = "Dismiss tooltip",
+                                                    tint = textMuted,
+                                                    modifier = Modifier
+                                                        .size(12.dp)
+                                                        .clickable { selectedIdx = null }
+                                                )
+                                            }
+                                        }
+                                        if (selectedMetric == AnalyticsChartMetric.CELLS) {
+                                            val preview = visibleCells.take(4).mapNotNull { cn ->
+                                                sample.cellVoltagesV.getOrNull(cn - 1)?.let { "C$cn:${String.format(Locale.US, "%.3f", it)}" }
+                                            }.joinToString(" ")
+                                            val preview2 = visibleCells.drop(4).take(4).mapNotNull { cn ->
+                                                sample.cellVoltagesV.getOrNull(cn - 1)?.let { "C$cn:${String.format(Locale.US, "%.3f", it)}" }
+                                            }.joinToString(" ")
+                                            if (preview.isNotBlank()) {
+                                                Text(preview, color = textPrimary, fontFamily = FontFamily.Monospace, fontSize = 8.5.sp, fontWeight = FontWeight.Bold)
+                                            }
+                                            if (preview2.isNotBlank()) {
+                                                Text(preview2, color = textPrimary, fontFamily = FontFamily.Monospace, fontSize = 8.5.sp, fontWeight = FontWeight.Bold)
+                                            }
+                                        } else {
+                                            val primaryVal = EnergyAnalyticsEvaluator.readMetricValue(sample, selectedMetric)?.let {
+                                                "${formatNumberOnly(it, selectedMetric)} ${selectedMetric.unit}"
+                                            } ?: "--"
+                                            Text(
+                                                text = "${selectedMetric.label}: $primaryVal",
+                                                color = metricPalette.primary,
+                                                style = TextStyle(fontFeatureSettings = "tnum"),
+                                                fontWeight = FontWeight.ExtraBold,
+                                                fontSize = 11.sp,
+                                                maxLines = 1
+                                            )
+                                            Text(
+                                                text = "SOC ${String.format(Locale.US, "%.0f%%", sample.socPercent)} · ${String.format(Locale.US, "%.2fV", sample.packVoltageV)} · ${String.format(Locale.US, "%+.1fA", sample.packCurrentA)}",
+                                                color = textSecondary,
+                                                style = TextStyle(fontFeatureSettings = "tnum"),
+                                                fontSize = 8.5.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
                                     }
                                 }
                             }
                         }
                     }
 
-                    // X-Axis Timestamps (Start / Mid / End)
+                    // X-Axis Timestamp Labels (Start / Mid / End)
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(start = 52.dp),
+                            .padding(start = 50.dp),
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Text(timeFmt.format(Date(minTs)), color = p.textMuted, fontFamily = FontFamily.Monospace, fontSize = 9.sp)
-                        Text(timeFmt.format(Date(midTs)), color = p.textMuted.copy(alpha = 0.72f), fontFamily = FontFamily.Monospace, fontSize = 9.sp)
-                        Text(timeFmt.format(Date(maxTs)), color = p.textMuted, fontFamily = FontFamily.Monospace, fontSize = 9.sp)
+                        Text(timeFmt.format(Date(minTs)), color = textMuted, style = TextStyle(fontFeatureSettings = "tnum"), fontSize = 9.sp)
+                        Text(timeFmt.format(Date(midTs)), color = textMuted.copy(alpha = 0.78f), style = TextStyle(fontFeatureSettings = "tnum"), fontSize = 9.sp)
+                        Text(timeFmt.format(Date(maxTs)), color = textMuted, style = TextStyle(fontFeatureSettings = "tnum"), fontSize = 9.sp)
                     }
 
-                    // Legend for Charge/Discharge Trend Chart
-                    if (selectedMetric == AnalyticsChartMetric.TREND) {
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(14.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            LegendDot(color = emeraldBright, label = "Charging (+)")
-                            LegendDot(color = cyanBright, label = "Discharging (−)")
-                            LegendDot(color = p.textMuted, label = "Idle")
+                    // Compact contextual legend & interaction hint
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (selectedMetric == AnalyticsChartMetric.TREND) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                LegendDot(color = emeraldBright, label = "Charge (+)")
+                                LegendDot(color = cyanBright, label = "Discharge (−)")
+                                LegendDot(color = Color(0xFF94A3B8), label = "Idle")
+                            }
+                        } else if (selectedMetric != AnalyticsChartMetric.CELLS) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                LegendDot(color = cyan, label = "Min")
+                                LegendDot(color = amber, label = "Max")
+                                LegendDot(color = metricPalette.primary, label = "Latest")
+                            }
+                        } else {
+                            Text(
+                                text = "Toggle C1–C8 chips above to isolate cells",
+                                color = textMuted,
+                                fontSize = 9.sp
+                            )
                         }
                     }
-
-                    // Interactive Selected Point Tooltip Card
-                    val sIdx = selectedIdx
-                    if (sIdx != null && sIdx in filtered.indices) {
-                        val s = filtered[sIdx]
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(11.dp))
-                                .background(recessedBg)
-                                .border(1.dp, chartColors.copy(alpha = 0.45f), RoundedCornerShape(11.dp))
-                                .padding(horizontal = 10.dp, vertical = 8.dp),
-                            verticalArrangement = Arrangement.spacedBy(2.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text(
-                                    text = "${detailTimeFmt.format(Date(s.timestampMs))} · #${s.sequenceNumber}",
-                                    color = p.textPrimary,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 10.sp
-                                )
-                                Text(
-                                    text = "Tap/drag to inspect",
-                                    color = p.textMuted,
-                                    fontSize = 9.sp
-                                )
-                            }
-                            if (selectedMetric == AnalyticsChartMetric.CELLS) {
-                                val cellSummary = visibleCells.mapNotNull { cn ->
-                                    s.cellVoltagesV.getOrNull(cn - 1)?.let { "C$cn ${String.format(Locale.US, "%.3fV", it)}" }
-                                }.joinToString(" · ")
-                                Text(
-                                    text = cellSummary.ifBlank { "No cell voltages recorded" },
-                                    color = cyanBright,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontSize = 10.sp,
-                                    lineHeight = 14.sp
-                                )
-                            } else {
-                                val primary = EnergyAnalyticsEvaluator.readMetricValue(s, selectedMetric)?.let {
-                                    EnergyAnalyticsEvaluator.formatMetricValue(it, selectedMetric)
-                                } ?: "--"
-                                Text(
-                                    text = "${selectedMetric.label}: $primary  ·  SOC ${String.format(Locale.US, "%.1f%%", s.socPercent)}  ·  ${String.format(Locale.US, "%.2fV", s.packVoltageV)}  ·  ${String.format(Locale.US, "%+.2fA", s.packCurrentA)}",
-                                    color = chartColors,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontSize = 10.sp,
-                                    lineHeight = 14.sp
-                                )
-                            }
-                        }
-                    } else {
-                        Text(
-                            text = "Tap or drag across the chart to inspect real samples · Lines break across missing data gaps",
-                            color = p.textMuted,
-                            fontSize = 9.sp
-                        )
-                    }
+                    Text(
+                        text = "Tap or drag across the chart to inspect real samples · Lines break & shade across gaps",
+                        color = textMuted,
+                        fontSize = 9.sp
+                    )
                 }
             }
         }
+    }
+}
+
+private fun computeWindowStats(
+    samples: List<TelemetryHistorySample>,
+    metric: AnalyticsChartMetric,
+    visibleCells: List<Int>
+): GraphWindowStats {
+    if (samples.isEmpty()) {
+        return GraphWindowStats(0.0, 0.0, 0.0, null, null, null, null, null, 0)
+    }
+    var minVal = Double.POSITIVE_INFINITY
+    var maxVal = Double.NEGATIVE_INFINITY
+    var sum = 0.0
+    var count = 0
+    var minIdx: Int? = null
+    var maxIdx: Int? = null
+    var firstVal: Double? = null
+    var latestVal: Double? = null
+    var latestIdx: Int? = null
+
+    if (metric == AnalyticsChartMetric.CELLS) {
+        samples.forEachIndexed { idx, s ->
+            var sampleSum = 0.0
+            var sampleCount = 0
+            visibleCells.forEach { cn ->
+                val v = s.cellVoltagesV.getOrNull(cn - 1)?.takeIf { it.isFinite() && it > 0.0 } ?: return@forEach
+                if (v < minVal) { minVal = v; minIdx = idx }
+                if (v > maxVal) { maxVal = v; maxIdx = idx }
+                sum += v
+                count++
+                sampleSum += v
+                sampleCount++
+            }
+            if (sampleCount > 0) {
+                val sampleAvg = sampleSum / sampleCount.toDouble()
+                if (firstVal == null) firstVal = sampleAvg
+                latestVal = sampleAvg
+                latestIdx = idx
+            }
+        }
+    } else {
+        samples.forEachIndexed { idx, s ->
+            val v = EnergyAnalyticsEvaluator.readMetricValue(s, metric) ?: return@forEach
+            if (firstVal == null) firstVal = v
+            if (v < minVal) { minVal = v; minIdx = idx }
+            if (v > maxVal) { maxVal = v; maxIdx = idx }
+            sum += v
+            count++
+            latestVal = v
+            latestIdx = idx
+        }
+    }
+    if (count == 0) {
+        return GraphWindowStats(0.0, 0.0, 0.0, null, null, null, null, null, 0)
+    }
+    return GraphWindowStats(
+        minVal = minVal,
+        maxVal = maxVal,
+        avgVal = sum / count.toDouble(),
+        latestVal = latestVal,
+        firstVal = firstVal,
+        minIndex = minIdx,
+        maxIndex = maxIdx,
+        latestIndex = latestIdx,
+        validCount = count
+    )
+}
+
+/**
+ * Min/max bucket decimation strictly for rendering large series smoothly without
+ * dropping peaks, valleys, or gap boundaries. Original samples stay untouched for stats & inspection.
+ */
+private fun decimateForRender(
+    samples: List<TelemetryHistorySample>,
+    metric: AnalyticsChartMetric,
+    maxVertices: Int
+): List<TelemetryHistorySample> {
+    if (samples.size <= maxVertices || metric == AnalyticsChartMetric.CELLS) return samples
+    val bucketCount = (maxVertices / 4).coerceAtLeast(2)
+    val step = samples.size.toDouble() / bucketCount.toDouble()
+    val result = ArrayList<TelemetryHistorySample>(maxVertices)
+    result.add(samples.first())
+    for (b in 0 until bucketCount) {
+        val start = (b * step).toInt().coerceIn(0, samples.lastIndex)
+        val end = (((b + 1) * step).toInt()).coerceIn(start + 1, samples.size)
+        val bucket = samples.subList(start, end)
+        val firstS = bucket.firstOrNull()
+        val lastS = bucket.lastOrNull()
+        val minS = bucket.minByOrNull { EnergyAnalyticsEvaluator.readMetricValue(it, metric) ?: Double.POSITIVE_INFINITY }
+        val maxS = bucket.maxByOrNull { EnergyAnalyticsEvaluator.readMetricValue(it, metric) ?: Double.NEGATIVE_INFINITY }
+        val ordered = listOfNotNull(firstS, minS, maxS, lastS).distinctBy { it.timestampMs }.sortedBy { it.timestampMs }
+        ordered.forEach { if (it.timestampMs != result.last().timestampMs) result.add(it) }
+    }
+    if (result.last().timestampMs != samples.last().timestampMs) {
+        result.add(samples.last())
+    }
+    return result
+}
+
+private fun formatNumberOnly(value: Double, metric: AnalyticsChartMetric): String {
+    val pattern = "%.${metric.decimals}f"
+    val isSignedMetric = metric == AnalyticsChartMetric.CURRENT ||
+        metric == AnalyticsChartMetric.POWER ||
+        metric == AnalyticsChartMetric.TREND
+    val normalized = if (isSignedMetric && abs(value) < 0.0005) 0.0 else value
+    val sign = if (isSignedMetric && normalized > 0.0) "+" else ""
+    return "$sign${String.format(Locale.US, pattern, normalized)}"
+}
+
+@Composable
+private fun GraphStatCard(
+    modifier: Modifier,
+    label: String,
+    value: String,
+    unit: String,
+    accent: Color
+) {
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(12.dp))
+            .background(Color(0xFFF6FAFE))
+            .border(1.dp, Color(0xFFD6E3EF), RoundedCornerShape(12.dp))
+            .padding(horizontal = 7.dp, vertical = 7.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        Text(
+            text = label,
+            color = Color(0xFF64748B),
+            fontWeight = FontWeight.Bold,
+            fontSize = 7.8.sp,
+            letterSpacing = 0.4.sp,
+            maxLines = 1
+        )
+        Text(
+            text = value,
+            color = accent,
+            style = TextStyle(fontFeatureSettings = "tnum"),
+            fontWeight = FontWeight.ExtraBold,
+            fontSize = 11.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Text(
+            text = unit,
+            color = Color(0xFF64748B),
+            fontSize = 7.5.sp,
+            maxLines = 1
+        )
+    }
+}
+
+@Composable
+private fun ChartToolIconBtn(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    desc: String,
+    enabled: Boolean,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .size(26.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (enabled) Color(0xFFF1F6FB) else Color(0xFFF8FAFC))
+            .border(1.dp, if (enabled) Color(0xFFCBDCEB) else Color(0xFFE2E8F0), RoundedCornerShape(8.dp))
+            .clickable(enabled = enabled, onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = desc,
+            tint = if (enabled) Color(0xFF0E7490) else Color(0xFF94A3B8),
+            modifier = Modifier.size(15.dp)
+        )
+    }
+}
+
+@Composable
+private fun LightGraphBanner(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    text: String,
+    color: Color,
+    bg: Color,
+    border: Color
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(bg)
+            .border(1.dp, border, RoundedCornerShape(10.dp))
+            .padding(horizontal = 10.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(7.dp)
+    ) {
+        Icon(imageVector = icon, contentDescription = null, tint = color, modifier = Modifier.size(14.dp))
+        Text(
+            text = text,
+            color = color,
+            fontSize = 10.sp,
+            lineHeight = 14.sp,
+            modifier = Modifier.weight(1f)
+        )
     }
 }
 
@@ -904,7 +1643,6 @@ private fun EnergyAnalyticsSummaryCard(
                 return@Column
             }
 
-            // Voltage Statistics (Calculated from measured samples)
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 AnalyticsMetricTile(
                     modifier = Modifier.weight(1f),
@@ -928,7 +1666,6 @@ private fun EnergyAnalyticsSummaryCard(
                 )
             }
 
-            // Current & Peak Statistics
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 AnalyticsMetricTile(
                     modifier = Modifier.weight(1f),
@@ -950,7 +1687,6 @@ private fun EnergyAnalyticsSummaryCard(
                 )
             }
 
-            // SOC Change & Charge/Discharge Duration
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 AnalyticsMetricTile(
                     modifier = Modifier.weight(1f),
@@ -980,7 +1716,6 @@ private fun EnergyAnalyticsSummaryCard(
                 )
             }
 
-            // Cell Imbalance Trend & Temperature Trend
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Column(
                     modifier = Modifier
@@ -1134,63 +1869,34 @@ private fun EmptyOrUnavailableChartBox(
     title: String,
     subtitle: String
 ) {
-    val p = LocalGigaPowerPalette.current
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(160.dp)
-            .clip(RoundedCornerShape(12.dp))
+            .height(176.dp)
+            .clip(RoundedCornerShape(16.dp))
             .background(recessedBg)
-            .border(1.dp, hairline, RoundedCornerShape(12.dp))
-            .padding(16.dp),
+            .border(1.dp, hairline, RoundedCornerShape(16.dp))
+            .padding(18.dp),
         contentAlignment = Alignment.Center
     ) {
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Icon(imageVector = icon, contentDescription = null, tint = iconColor, modifier = Modifier.size(22.dp))
+            Icon(imageVector = icon, contentDescription = null, tint = iconColor, modifier = Modifier.size(24.dp))
             Text(
                 text = title,
-                color = p.textPrimary,
+                color = Color(0xFF0F172A),
                 fontWeight = FontWeight.SemiBold,
-                fontSize = 12.sp
+                fontSize = 12.5.sp
             )
             Text(
                 text = subtitle,
-                color = p.textMuted,
+                color = Color(0xFF64748B),
                 fontSize = 10.sp,
                 lineHeight = 14.sp
             )
         }
-    }
-}
-
-@Composable
-private fun HistoryNoticeBanner(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    text: String,
-    color: Color,
-    isDark: Boolean
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
-            .background(color.copy(alpha = if (isDark) 0.12f else 0.09f))
-            .border(1.dp, color.copy(alpha = 0.36f), RoundedCornerShape(10.dp))
-            .padding(horizontal = 10.dp, vertical = 7.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(7.dp)
-    ) {
-        Icon(imageVector = icon, contentDescription = null, tint = color, modifier = Modifier.size(14.dp))
-        Text(
-            text = text,
-            color = color,
-            fontSize = 10.sp,
-            lineHeight = 14.sp,
-            modifier = Modifier.weight(1f)
-        )
     }
 }
 
@@ -1208,9 +1914,9 @@ private fun LegendDot(color: Color, label: String) {
         )
         Text(
             text = label,
-            color = LocalGigaPowerPalette.current.textMuted,
+            color = Color(0xFF475569),
             fontSize = 9.sp,
-            fontFamily = FontFamily.Monospace
+            fontWeight = FontWeight.Medium
         )
     }
 }
