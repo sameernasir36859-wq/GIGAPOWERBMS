@@ -267,13 +267,13 @@ fun ConfigCommandCenterSection(
             ).joinToString(" · "),
             badgeText = if (gatewayOnline) "READY" else "LOCKED",
             badgeColor = if (gatewayOnline) t.emeraldBright else t.amber,
-            borderColor = if (!syncError.isNullOrBlank()) t.red.copy(alpha = 0.6f) else null,
+            borderColor = if (!syncError.isNullOrBlank()) t.danger.copy(alpha = 0.6f) else null,
             contentPadding = 10.dp,
             persistentAlertContent = if (!syncError.isNullOrBlank() || !disabledReason.isNullOrBlank()) {
                 {
                     PersistentSectionAlert(
                         text = syncError ?: disabledReason.orEmpty(),
-                        accentColor = if (!syncError.isNullOrBlank()) t.red else t.amber
+                        accentColor = if (!syncError.isNullOrBlank()) t.danger else t.amber
                     )
                 }
             } else null
