@@ -8,6 +8,7 @@ import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.database.DataSnapshot
 import com.google.firebase.database.DatabaseError
+import com.google.firebase.database.DatabaseException
 import com.google.firebase.database.FirebaseDatabase
 import com.google.firebase.database.ServerValue
 import com.google.firebase.database.ValueEventListener
@@ -48,6 +49,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import org.json.JSONArray
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -333,7 +335,9 @@ data class RemoteDashboardSnapshot(
     val lastCommandMessage: String? = null,
     val networkAvailable: Boolean = false,
     val fcmRegisteredToken: String? = null,
-    val fcmStatusMessage: String = "Pending"
+    val fcmStatusMessage: String = "Pending",
+    val firestoreQuotaLimited: Boolean = false,
+    val deviceValidationMessage: String? = null
 ) {
     val serverNowMs: Long
         get() = System.currentTimeMillis() + rtdbServerOffsetMs
@@ -413,6 +417,7 @@ class RemoteFirebaseDashboardRepository(context: Context) {
         private const val KEY_SELECTED_DEVICE_NAME = "selected_gateway_device_name"
         private const val KEY_LAST_CYCLE_PREFIX = "last_cycle_"
         private const val KEY_OWNER_UID_PREFIX = "owner_uid_"
+        private const val KEY_VERIFIED_DEVICES_PREFIX = "verified_devices_json_"
         private const val KEY_FCM_TOKEN = "fcm_registration_token"
         private const val KEY_FCM_DEVICE_PREFIX = "fcm_synced_device_"
         private const val COMMAND_EXPIRY_MS = 90_000L
@@ -505,12 +510,16 @@ class RemoteFirebaseDashboardRepository(context: Context) {
     private var fsConfigFallbackReg: ListenerRegistration? = null
     private var fsCommandsFallbackReg: ListenerRegistration? = null
     private var tickerJob: Job? = null
+    private var rtdbProbeJob: Job? = null
 
+    private val quotaGuard = FirestoreQuotaGuard()
     private val packetTimestampsMs = ArrayDeque<Long>()
     private var liveHistorySeq: Long = 1L
     private var attachedDeviceUidKey: String? = null
     private var activeFsListeners = 0
     private var activeRtdbListeners = 0
+    private var rtdbProbeInFlight = false
+    private var fsDiscoveryInFlight = false
     private var started = false
 
     fun start() {
@@ -554,6 +563,8 @@ class RemoteFirebaseDashboardRepository(context: Context) {
     fun dispose() {
         tickerJob?.cancel()
         tickerJob = null
+        rtdbProbeJob?.cancel()
+        rtdbProbeJob = null
         detachDeviceListeners()
         detachDiscoveryListener()
         detachRtdbSystemListeners()
@@ -564,6 +575,11 @@ class RemoteFirebaseDashboardRepository(context: Context) {
     }
 
     private fun handleAuthUserChanged(user: FirebaseUser?) {
+        rtdbProbeJob?.cancel()
+        rtdbProbeJob = null
+        rtdbProbeInFlight = false
+        fsDiscoveryInFlight = false
+
         if (user == null) {
             detachDeviceListeners()
             detachDiscoveryListener()
@@ -578,7 +594,9 @@ class RemoteFirebaseDashboardRepository(context: Context) {
                 selectedDeviceName = prefs.getString(KEY_SELECTED_DEVICE_NAME, null)?.takeIf { it.isNotBlank() },
                 networkAvailable = _snapshot.value.networkAvailable,
                 fcmRegisteredToken = _snapshot.value.fcmRegisteredToken,
-                fcmStatusMessage = "Sign in to register Android push alerts"
+                fcmStatusMessage = "Sign in to register Android push alerts",
+                firestoreQuotaLimited = quotaGuard.isInCooldown(),
+                firestoreStatus = if (quotaGuard.isInCooldown()) RemoteSyncDefaults.FIRESTORE_STATUS_QUOTA_EXHAUSTED else "Idle"
             )
             return
         }
@@ -602,12 +620,35 @@ class RemoteFirebaseDashboardRepository(context: Context) {
             return
         }
 
-        attachDeviceDiscovery(user.uid)
-
-        val savedId = _snapshot.value.selectedDeviceId
-        if (!savedId.isNullOrBlank()) {
-            attachToDevice(user.uid, savedId, _snapshot.value.selectedDeviceName)
+        // Prevent leaking a previous account's persisted selection before ownership is verified.
+        val rawSavedId = prefs.getString(KEY_SELECTED_DEVICE_ID, null)?.takeIf { it.isNotBlank() }
+        val savedOwner = rawSavedId?.let { getCachedVerifiedOwnerUid(it) }
+        val allowedSavedId = if (rawSavedId != null && (savedOwner == null || savedOwner == user.uid)) {
+            rawSavedId
+        } else {
+            detachDeviceListeners()
+            _snapshot.value = _snapshot.value.copy(
+                selectedDeviceId = null,
+                selectedDeviceName = null,
+                discoveredDevices = emptyList(),
+                gatewayStatus = null,
+                latestTelemetry = null,
+                activeConfig = null,
+                remoteCommands = emptyList(),
+                historySamples = emptyList()
+            )
+            null
         }
+
+        // 1. RTDB-first discovery & ownership probe (works even when Firestore quota is exhausted).
+        if (rtdb != null) {
+            probeAndAttachPrimaryGateway(user.uid, allowedSavedId)
+        } else if (!allowedSavedId.isNullOrBlank()) {
+            attachToDevice(user.uid, allowedSavedId, _snapshot.value.selectedDeviceName)
+        }
+
+        // 2. Optional Firestore metadata discovery (skipped automatically during quota cooldown).
+        attachDeviceDiscovery(user.uid)
     }
 
     fun setAuthBusy(busy: Boolean, error: String? = null) {
@@ -709,51 +750,83 @@ class RemoteFirebaseDashboardRepository(context: Context) {
     }
 
     fun selectGatewayDevice(deviceId: String, deviceName: String? = null) {
-        val cleaned = deviceId.trim().replace(Regex("[^a-zA-Z0-9_\\-]"), "_")
-        if (cleaned.isEmpty() || RemoteFreshnessEvaluator.isDemoOrPlaceholderId(null, cleaned)) {
-            updateError("Invalid or demo gateway device ID rejected.")
+        val cleaned = DeviceDiscoveryPolicy.sanitizeDeviceId(deviceId)
+        if (!DeviceDiscoveryPolicy.isValidDeviceId(cleaned)) {
+            val msg = "Invalid or demo gateway device ID rejected."
+            _snapshot.value = _snapshot.value.copy(deviceValidationMessage = msg)
+            updateError(msg)
             return
         }
-        val name = deviceName?.trim()?.takeIf { it.isNotBlank() } ?: cleaned
-        prefs.edit()
-            .putString(KEY_SELECTED_DEVICE_ID, cleaned)
-            .putString(KEY_SELECTED_DEVICE_NAME, name)
-            .apply()
-
-        val lastCycle = prefs.getLong("$KEY_LAST_CYCLE_PREFIX$cleaned", -1L).takeIf { it >= 0L }
-        _snapshot.value = _snapshot.value.copy(
-            selectedDeviceId = cleaned,
-            selectedDeviceName = name,
-            gatewayStatus = null,
-            latestTelemetry = null,
-            activeConfig = null,
-            remoteCommands = emptyList(),
-            historySamples = emptyList(),
-            lastError = null,
-            lastRtdbError = null,
-            lastFirestoreError = null,
-            lastCommandMessage = null,
-            lastKnownCycleCount = lastCycle,
-            packetsReceivedSession = 0L,
-            streamHz = 0.0
-        )
-        packetTimestampsMs.clear()
-        alarmManager.refreshActiveDevice(cleaned)
-
+        val requestedName = deviceName?.trim()?.takeIf { it.isNotBlank() } ?: cleaned
         val user = auth?.currentUser
-        if (user != null && user.isEmailVerified) {
-            attachToDevice(user.uid, cleaned, name)
+        if (user == null || !user.isEmailVerified) {
+            val msg = "Sign in with a verified Google account before selecting a gateway device."
+            _snapshot.value = _snapshot.value.copy(deviceValidationMessage = msg)
+            updateError(msg)
+            return
         }
+
+        if (rtdb != null) {
+            // Manual device ID entry alone is NEVER proof of ownership; verify via RTDB first.
+            rtdbProbeJob?.cancel()
+            rtdbProbeInFlight = true
+            updateDiscoveringState()
+            _snapshot.value = _snapshot.value.copy(
+                deviceValidationMessage = "Verifying ownership for $cleaned..."
+            )
+            rtdbProbeJob = scope.launch {
+                val (decision, rtdbDevice) = verifyAndLoadRtdbDeviceMeta(
+                    uid = user.uid,
+                    deviceId = cleaned,
+                    preferredName = requestedName
+                )
+                rtdbProbeInFlight = false
+                if (decision.ok && rtdbDevice != null) {
+                    applyVerifiedSelectedDevice(user.uid, rtdbDevice)
+                } else {
+                    _snapshot.value = _snapshot.value.copy(
+                        deviceValidationMessage = decision.message,
+                        isDiscoveringDevices = fsDiscoveryInFlight
+                    )
+                    updateError(decision.message)
+                }
+            }
+            return
+        }
+
+        // Rare fallback when RTDB instance itself is unavailable.
+        val fallbackDevice = DeviceDiscoveryPolicy.buildRtdbFallbackDevice(
+            deviceId = cleaned,
+            deviceName = requestedName
+        )
+        applyVerifiedSelectedDevice(user.uid, fallbackDevice, persistOwnerCache = false)
     }
 
     fun refreshDiscoveryAndHistory() {
         val user = auth?.currentUser ?: return
         if (!user.isEmailVerified) return
+        if (rtdb != null && (attachedDeviceUidKey == null || _snapshot.value.selectedDeviceId.isNullOrBlank())) {
+            probeAndAttachPrimaryGateway(user.uid, _snapshot.value.selectedDeviceId)
+        }
         scope.launch {
-            fetchDevicesOnce(user.uid)
-            val devId = _snapshot.value.selectedDeviceId
-            if (!devId.isNullOrBlank()) {
-                loadFirestoreHistory(user.uid, devId)
+            if (!quotaGuard.isInCooldown()) {
+                fetchDevicesOnce(user.uid)
+                val devId = _snapshot.value.selectedDeviceId
+                if (!devId.isNullOrBlank()) {
+                    loadFirestoreHistory(user.uid, devId)
+                }
+            } else {
+                val remSec = quotaGuard.remainingSeconds()
+                _snapshot.value = _snapshot.value.copy(
+                    firestoreStatus = RemoteSyncDefaults.FIRESTORE_STATUS_QUOTA_EXHAUSTED,
+                    firestoreQuotaLimited = true,
+                    deviceValidationMessage = _snapshot.value.deviceValidationMessage
+                        ?: if (_snapshot.value.selectedDeviceId != null) {
+                            "RTDB active · Firestore read quota cooldown (${remSec}s)"
+                        } else {
+                            null
+                        }
+                )
             }
         }
     }
@@ -762,6 +835,15 @@ class RemoteFirebaseDashboardRepository(context: Context) {
         val user = auth?.currentUser ?: return
         val devId = _snapshot.value.selectedDeviceId ?: return
         if (!user.isEmailVerified) return
+        if (quotaGuard.isInCooldown()) {
+            _snapshot.value = _snapshot.value.copy(
+                isLoadingHistory = false,
+                firestoreStatus = RemoteSyncDefaults.FIRESTORE_STATUS_QUOTA_EXHAUSTED,
+                firestoreQuotaLimited = true,
+                historyError = "Firestore quota exhausted — history paused (${quotaGuard.remainingSeconds()}s cooldown). Live RTDB unaffected."
+            )
+            return
+        }
         scope.launch {
             loadFirestoreHistory(user.uid, devId)
         }
@@ -808,13 +890,236 @@ class RemoteFirebaseDashboardRepository(context: Context) {
         rtdbOffsetListener = null
     }
 
+    private fun probeAndAttachPrimaryGateway(uid: String, preferredSavedId: String?) {
+        val db = rtdb ?: return
+        rtdbProbeJob?.cancel()
+        rtdbProbeInFlight = true
+        updateDiscoveringState()
+
+        val savedOwner = preferredSavedId?.let { getCachedVerifiedOwnerUid(it) }
+        val cachedIds = loadCachedDiscoveredDeviceIds(uid)
+        val candidates = DeviceDiscoveryPolicy.candidateProbeIds(
+            persistedSelectedId = preferredSavedId,
+            persistedSelectedOwnerUid = savedOwner,
+            signedInUid = uid,
+            cachedIdsForUid = cachedIds
+        )
+        if (candidates.isEmpty()) {
+            rtdbProbeInFlight = false
+            updateDiscoveringState()
+            return
+        }
+
+        rtdbProbeJob = scope.launch {
+            var verifiedDevice: RemoteGatewayDevice? = null
+            var lastRejectionMsg: String? = null
+
+            for (candidateId in candidates) {
+                val (decision, dev) = verifyAndLoadRtdbDeviceMeta(
+                    uid = uid,
+                    deviceId = candidateId,
+                    preferredName = if (candidateId == preferredSavedId) _snapshot.value.selectedDeviceName else null
+                )
+                if (decision.ok && dev != null) {
+                    verifiedDevice = dev
+                    break
+                }
+                if (candidateId == preferredSavedId &&
+                    (decision.outcome == RtdbOwnershipOutcome.UID_MISMATCH ||
+                        decision.outcome == RtdbOwnershipOutcome.PERMISSION_DENIED)
+                ) {
+                    Log.w(TAG, "Persisted gateway $candidateId rejected for current UID: ${decision.message}")
+                    lastRejectionMsg = decision.message
+                }
+            }
+
+            rtdbProbeInFlight = false
+            // Confirm user has not signed out or switched mid-probe.
+            if (auth?.currentUser?.uid != uid) {
+                updateDiscoveringState()
+                return@launch
+            }
+
+            if (verifiedDevice != null) {
+                applyVerifiedSelectedDevice(uid, verifiedDevice)
+                // Keep RTDB instance awake after successful probe.
+                runCatching { db.goOnline() }
+            } else {
+                _snapshot.value = _snapshot.value.copy(
+                    isDiscoveringDevices = fsDiscoveryInFlight,
+                    deviceValidationMessage = lastRejectionMsg
+                        ?: _snapshot.value.deviceValidationMessage
+                )
+            }
+        }
+    }
+
+    private suspend fun verifyAndLoadRtdbDeviceMeta(
+        uid: String,
+        deviceId: String,
+        preferredName: String? = null
+    ): Pair<RtdbOwnershipDecision, RemoteGatewayDevice?> {
+        val db = rtdb ?: return RtdbOwnershipDecision(
+            ok = false,
+            outcome = RtdbOwnershipOutcome.ERROR,
+            deviceId = deviceId,
+            message = "Firebase RTDB is not initialized."
+        ) to null
+
+        val user = auth?.currentUser
+        if (user == null || user.uid != uid || !user.isEmailVerified) {
+            return DeviceDiscoveryPolicy.evaluateRtdbOwnership(
+                signedInUid = user?.uid,
+                emailVerified = user?.isEmailVerified == true,
+                rawDeviceId = deviceId,
+                rtdbOwnerUid = null
+            ) to null
+        }
+
+        val ownerResult = runCatching {
+            val snap = db.getReference("devices/$deviceId/ownerUid").get().await()
+            usageTracker.recordRtdbRead(snap.value?.toString()?.length?.toLong())
+            snap.getValue(String::class.java)
+        }
+        if (ownerResult.isFailure) {
+            val err = ownerResult.exceptionOrNull()
+            val errMsg = err?.message.orEmpty()
+            val denied = err is DatabaseException && (
+                errMsg.contains("permission denied", ignoreCase = true) ||
+                    errMsg.contains("permission_denied", ignoreCase = true)
+                )
+            val decision = if (denied) {
+                DeviceDiscoveryPolicy.evaluateRtdbOwnership(
+                    signedInUid = uid,
+                    emailVerified = true,
+                    rawDeviceId = deviceId,
+                    rtdbOwnerUid = null,
+                    permissionDenied = true
+                )
+            } else {
+                RtdbOwnershipDecision(
+                    ok = false,
+                    outcome = RtdbOwnershipOutcome.ERROR,
+                    deviceId = deviceId,
+                    message = "Unable to verify gateway '$deviceId' via RTDB: ${errMsg.ifBlank { "network error" }}"
+                )
+            }
+            return decision to null
+        }
+
+        val ownerUid = ownerResult.getOrNull()
+        val decision = DeviceDiscoveryPolicy.evaluateRtdbOwnership(
+            signedInUid = uid,
+            emailVerified = true,
+            rawDeviceId = deviceId,
+            rtdbOwnerUid = ownerUid
+        )
+        if (!decision.ok) {
+            return decision to null
+        }
+
+        // Best-effort read of optional RTDB meta node for display name/chemistry/cellCount.
+        val metaSnap = runCatching {
+            db.getReference("devices/$deviceId/meta").get().await()
+        }.getOrNull()
+        val metaName = metaSnap?.child("deviceName")?.getValue(String::class.java)
+        val metaChem = metaSnap?.child("chemistry")?.getValue(String::class.java)
+        val metaCells = metaSnap?.child("cellCount")?.getValue(Long::class.java)?.toInt()
+        val metaCap = metaSnap?.child("nominalCapacityAh")?.getValue(Double::class.java)
+            ?: metaSnap?.child("nominalCapacityAh")?.getValue(Long::class.java)?.toDouble()
+        val metaUpdated = metaSnap?.child("updatedAt")?.value?.let { parseCloudTimestampMs(it) }
+
+        val device = DeviceDiscoveryPolicy.buildRtdbFallbackDevice(
+            deviceId = deviceId,
+            deviceName = metaName?.takeIf { it.isNotBlank() } ?: preferredName,
+            chemistry = metaChem,
+            cellCount = metaCells,
+            nominalCapacityAh = metaCap,
+            updatedAtMs = metaUpdated
+        )
+        return decision to device
+    }
+
+    private fun applyVerifiedSelectedDevice(
+        uid: String,
+        device: RemoteGatewayDevice,
+        persistOwnerCache: Boolean = true
+    ) {
+        val cleaned = device.deviceId
+        val name = device.deviceName.trim().takeIf { it.isNotBlank() } ?: cleaned
+        val editor = prefs.edit()
+            .putString(KEY_SELECTED_DEVICE_ID, cleaned)
+            .putString(KEY_SELECTED_DEVICE_NAME, name)
+        if (persistOwnerCache) {
+            editor.putString("$KEY_OWNER_UID_PREFIX$cleaned", uid)
+        }
+        editor.apply()
+
+        val mergedDevices = DeviceDiscoveryPolicy.mergeDiscoveredDevices(
+            _snapshot.value.discoveredDevices,
+            device
+        )
+        if (persistOwnerCache) {
+            persistDiscoveredDeviceIds(uid, mergedDevices.map { it.deviceId })
+        }
+
+        val switchingDevice = _snapshot.value.selectedDeviceId != cleaned || attachedDeviceUidKey != "$uid::$cleaned"
+        val lastCycle = prefs.getLong("$KEY_LAST_CYCLE_PREFIX$cleaned", -1L).takeIf { it >= 0L }
+        _snapshot.value = if (switchingDevice) {
+            packetTimestampsMs.clear()
+            _snapshot.value.copy(
+                selectedDeviceId = cleaned,
+                selectedDeviceName = name,
+                discoveredDevices = mergedDevices,
+                isDiscoveringDevices = fsDiscoveryInFlight,
+                deviceValidationMessage = null,
+                gatewayStatus = null,
+                latestTelemetry = null,
+                activeConfig = null,
+                remoteCommands = emptyList(),
+                historySamples = emptyList(),
+                lastError = null,
+                lastRtdbError = null,
+                lastCommandMessage = null,
+                lastKnownCycleCount = lastCycle,
+                packetsReceivedSession = 0L,
+                streamHz = 0.0
+            )
+        } else {
+            _snapshot.value.copy(
+                selectedDeviceId = cleaned,
+                selectedDeviceName = name,
+                discoveredDevices = mergedDevices,
+                isDiscoveringDevices = fsDiscoveryInFlight,
+                deviceValidationMessage = null
+            )
+        }
+        alarmManager.refreshActiveDevice(cleaned)
+        attachToDevice(uid, cleaned, name)
+    }
+
     private fun attachDeviceDiscovery(uid: String) {
         detachDiscoveryListener()
         val fs = firestore ?: run {
+            fsDiscoveryInFlight = false
+            updateDiscoveringState()
             _snapshot.value = _snapshot.value.copy(firestoreStatus = "Unavailable")
             return
         }
-        _snapshot.value = _snapshot.value.copy(isDiscoveringDevices = true, firestoreStatus = "Connecting")
+        if (quotaGuard.isInCooldown()) {
+            fsDiscoveryInFlight = false
+            updateDiscoveringState()
+            _snapshot.value = _snapshot.value.copy(
+                firestoreStatus = RemoteSyncDefaults.FIRESTORE_STATUS_QUOTA_EXHAUSTED,
+                firestoreQuotaLimited = true
+            )
+            return
+        }
+        fsDiscoveryInFlight = true
+        _snapshot.value = _snapshot.value.copy(
+            isDiscoveringDevices = true,
+            firestoreStatus = "Connecting"
+        )
         activeFsListeners += 1
         updateListenerCounts()
         deviceListRegistration = fs.collection("devices")
@@ -822,34 +1127,50 @@ class RemoteFirebaseDashboardRepository(context: Context) {
             .limit(20)
             .addSnapshotListener { snap, error ->
                 if (error != null) {
-                    val msg = "Device discovery error: ${error.message ?: error.code}"
-                    Log.w(TAG, msg)
-                    _snapshot.value = _snapshot.value.copy(
-                        isDiscoveringDevices = false,
-                        firestoreStatus = error.code.name,
-                        lastFirestoreError = msg
+                    fsDiscoveryInFlight = false
+                    handleFirestoreError(
+                        context = "Device discovery error",
+                        codeName = error.code.name,
+                        message = error.message ?: error.code.name,
+                        detachDiscovery = true
                     )
+                    updateDiscoveringState()
                     return@addSnapshotListener
                 }
+                quotaGuard.recordSuccess()
                 usageTracker.recordFirestoreRead(maxOf(1L, (snap?.documentChanges?.size ?: 1).toLong()))
-                val devices = snap?.documents.orEmpty()
+                val fsDevices = snap?.documents.orEmpty()
                     .mapNotNull { mapFirestoreDevice(it) }
                     .sortedByDescending { it.updatedAtMs ?: 0L }
+
+                // Preserve any RTDB-verified device even if Firestore returns partial/empty data.
+                var merged = fsDevices
+                val curSelected = _snapshot.value.selectedDeviceId
+                if (!curSelected.isNullOrBlank()) {
+                    val existingSelected = _snapshot.value.discoveredDevices.firstOrNull { it.deviceId == curSelected }
+                    if (existingSelected != null) {
+                        merged = DeviceDiscoveryPolicy.mergeDiscoveredDevices(merged, existingSelected)
+                    }
+                }
+                persistDiscoveredDeviceIds(uid, merged.map { it.deviceId })
+
+                fsDiscoveryInFlight = false
                 _snapshot.value = _snapshot.value.copy(
-                    discoveredDevices = devices,
-                    isDiscoveringDevices = false,
+                    discoveredDevices = merged,
+                    isDiscoveringDevices = rtdbProbeInFlight,
                     firestoreStatus = "Connected",
+                    firestoreQuotaLimited = false,
                     lastFirestoreError = null
                 )
-                // Auto-select first real gateway device if none is currently selected.
-                val curSelected = _snapshot.value.selectedDeviceId
-                if (curSelected.isNullOrBlank() && devices.isNotEmpty()) {
-                    val first = devices.first()
+                // Only route auto-selection through RTDB ownership verification when nothing is attached yet.
+                if (curSelected.isNullOrBlank() && fsDevices.isNotEmpty()) {
+                    val first = fsDevices.first()
                     selectGatewayDevice(first.deviceId, first.deviceName)
                 } else if (!curSelected.isNullOrBlank()) {
-                    devices.firstOrNull { it.deviceId == curSelected }?.let { match ->
+                    fsDevices.firstOrNull { it.deviceId == curSelected }?.let { match ->
                         if (match.deviceName != _snapshot.value.selectedDeviceName) {
                             _snapshot.value = _snapshot.value.copy(selectedDeviceName = match.deviceName)
+                            prefs.edit().putString(KEY_SELECTED_DEVICE_NAME, match.deviceName).apply()
                         }
                     }
                 }
@@ -858,30 +1179,55 @@ class RemoteFirebaseDashboardRepository(context: Context) {
 
     private suspend fun fetchDevicesOnce(uid: String) {
         val fs = firestore ?: return
-        _snapshot.value = _snapshot.value.copy(isDiscoveringDevices = true)
+        if (quotaGuard.isInCooldown()) {
+            _snapshot.value = _snapshot.value.copy(
+                firestoreStatus = RemoteSyncDefaults.FIRESTORE_STATUS_QUOTA_EXHAUSTED,
+                firestoreQuotaLimited = true
+            )
+            return
+        }
+        fsDiscoveryInFlight = true
+        updateDiscoveringState()
         runCatching {
             val snap = fs.collection("devices")
                 .whereEqualTo("ownerUid", uid)
                 .limit(20)
                 .get()
                 .await()
+            quotaGuard.recordSuccess()
             usageTracker.recordFirestoreRead(maxOf(1L, snap.size().toLong()))
-            val devices = snap.documents.mapNotNull { mapFirestoreDevice(it) }
+            val fsDevices = snap.documents.mapNotNull { mapFirestoreDevice(it) }
                 .sortedByDescending { it.updatedAtMs ?: 0L }
+            var merged = fsDevices
+            val curSelected = _snapshot.value.selectedDeviceId
+            if (!curSelected.isNullOrBlank()) {
+                val existingSelected = _snapshot.value.discoveredDevices.firstOrNull { it.deviceId == curSelected }
+                if (existingSelected != null) {
+                    merged = DeviceDiscoveryPolicy.mergeDiscoveredDevices(merged, existingSelected)
+                }
+            }
+            persistDiscoveredDeviceIds(uid, merged.map { it.deviceId })
+            fsDiscoveryInFlight = false
             _snapshot.value = _snapshot.value.copy(
-                discoveredDevices = devices,
-                isDiscoveringDevices = false,
+                discoveredDevices = merged,
+                isDiscoveringDevices = rtdbProbeInFlight,
                 firestoreStatus = "Connected",
+                firestoreQuotaLimited = false,
                 lastFirestoreError = null
             )
-            if (_snapshot.value.selectedDeviceId.isNullOrBlank() && devices.isNotEmpty()) {
-                selectGatewayDevice(devices.first().deviceId, devices.first().deviceName)
+            if (_snapshot.value.selectedDeviceId.isNullOrBlank() && fsDevices.isNotEmpty()) {
+                selectGatewayDevice(fsDevices.first().deviceId, fsDevices.first().deviceName)
             }
         }.onFailure { err ->
-            _snapshot.value = _snapshot.value.copy(
-                isDiscoveringDevices = false,
-                lastFirestoreError = "Refresh failed: ${err.message}"
+            fsDiscoveryInFlight = false
+            val codeName = (err as? FirebaseFirestoreException)?.code?.name
+            handleFirestoreError(
+                context = "Refresh failed",
+                codeName = codeName,
+                message = err.message ?: codeName ?: "unknown error",
+                detachDiscovery = false
             )
+            updateDiscoveringState()
         }
     }
 
@@ -892,6 +1238,21 @@ class RemoteFirebaseDashboardRepository(context: Context) {
             updateListenerCounts()
         }
         deviceListRegistration = null
+        fsDiscoveryInFlight = false
+    }
+
+    private fun detachFirestoreSecondaryListeners() {
+        fsAlarmsListenerReg?.let { it.remove(); activeFsListeners = (activeFsListeners - 1).coerceAtLeast(0) }
+        fsStatusFallbackReg?.let { it.remove(); activeFsListeners = (activeFsListeners - 1).coerceAtLeast(0) }
+        fsTelemetryFallbackReg?.let { it.remove(); activeFsListeners = (activeFsListeners - 1).coerceAtLeast(0) }
+        fsConfigFallbackReg?.let { it.remove(); activeFsListeners = (activeFsListeners - 1).coerceAtLeast(0) }
+        fsCommandsFallbackReg?.let { it.remove(); activeFsListeners = (activeFsListeners - 1).coerceAtLeast(0) }
+        fsAlarmsListenerReg = null
+        fsStatusFallbackReg = null
+        fsTelemetryFallbackReg = null
+        fsConfigFallbackReg = null
+        fsCommandsFallbackReg = null
+        updateListenerCounts()
     }
 
     private fun attachToDevice(uid: String, deviceId: String, deviceName: String?) {
@@ -899,21 +1260,23 @@ class RemoteFirebaseDashboardRepository(context: Context) {
         if (attachedDeviceUidKey == key) return
         detachDeviceListeners()
         attachedDeviceUidKey = key
-        prefs.edit().putString("$KEY_OWNER_UID_PREFIX$deviceId", uid).apply()
         alarmManager.refreshActiveDevice(deviceId)
 
         val db = rtdb
         if (db != null) {
             attachRtdbDeviceListeners(db, uid, deviceId)
-        } else {
+        } else if (!quotaGuard.isInCooldown()) {
             attachFirestoreFallbackListeners(uid, deviceId)
         }
-        attachFirestoreAlarmListener(uid, deviceId)
-        syncFcmTokenForDevice(uid, deviceId)
-
-        // Load genuine Firestore historical samples once per device switch.
-        scope.launch {
-            loadFirestoreHistory(uid, deviceId)
+        if (!quotaGuard.isInCooldown()) {
+            attachFirestoreAlarmListener(uid, deviceId)
+            syncFcmTokenForDevice(uid, deviceId)
+            // Load genuine Firestore historical samples once per device switch.
+            scope.launch {
+                loadFirestoreHistory(uid, deviceId)
+            }
+        } else {
+            syncFcmTokenForDevice(uid, deviceId)
         }
     }
 
@@ -925,8 +1288,13 @@ class RemoteFirebaseDashboardRepository(context: Context) {
                 usageTracker.recordRtdbListenerCallback(snap.value?.toString()?.length?.toLong())
                 val status = parseRtdbGatewayStatus(deviceId, snap)
                 if (status != null && status.ownerUid.isNotBlank() && status.ownerUid != uid) {
+                    detachDeviceListeners()
+                    _snapshot.value = _snapshot.value.copy(gatewayStatus = null, latestTelemetry = null)
                     updateRtdbError("Owner UID mismatch on $sPath")
                     return
+                }
+                if (status != null && status.ownerUid == uid) {
+                    prefs.edit().putString("$KEY_OWNER_UID_PREFIX$deviceId", uid).apply()
                 }
                 _snapshot.value = _snapshot.value.copy(
                     gatewayStatus = status,
@@ -937,7 +1305,7 @@ class RemoteFirebaseDashboardRepository(context: Context) {
                 val msg = "RTDB status error ($sPath): ${error.message}"
                 Log.w(TAG, msg)
                 updateRtdbError(msg)
-                if (error.code == DatabaseError.PERMISSION_DENIED) {
+                if (error.code == DatabaseError.PERMISSION_DENIED && !quotaGuard.isInCooldown()) {
                     attachFirestoreFallbackListeners(uid, deviceId)
                 }
             }
@@ -955,8 +1323,13 @@ class RemoteFirebaseDashboardRepository(context: Context) {
                 val frame = parseRtdbTelemetry(deviceId, snap, "RTDB")
                 if (frame != null) {
                     if (frame.ownerUid.isNotBlank() && frame.ownerUid != uid) {
+                        detachDeviceListeners()
+                        _snapshot.value = _snapshot.value.copy(gatewayStatus = null, latestTelemetry = null)
                         updateRtdbError("Owner UID mismatch on $tPath")
                         return
+                    }
+                    if (frame.ownerUid == uid) {
+                        prefs.edit().putString("$KEY_OWNER_UID_PREFIX$deviceId", uid).apply()
                     }
                     handleIncomingTelemetry(uid, deviceId, frame)
                 }
@@ -965,7 +1338,7 @@ class RemoteFirebaseDashboardRepository(context: Context) {
                 val msg = "RTDB telemetry error ($tPath): ${error.message}"
                 Log.w(TAG, msg)
                 updateRtdbError(msg)
-                if (error.code == DatabaseError.PERMISSION_DENIED) {
+                if (error.code == DatabaseError.PERMISSION_DENIED && !quotaGuard.isInCooldown()) {
                     attachFirestoreFallbackListeners(uid, deviceId)
                 }
             }
@@ -1158,17 +1531,23 @@ class RemoteFirebaseDashboardRepository(context: Context) {
 
     private fun attachFirestoreAlarmListener(uid: String, deviceId: String) {
         val fs = firestore ?: return
-        if (fsAlarmsListenerReg != null) return
+        if (fsAlarmsListenerReg != null || quotaGuard.isInCooldown()) return
         fsAlarmsListenerReg = fs.collection("devices").document(deviceId)
             .collection("alarms")
             .whereEqualTo("ownerUid", uid)
             .limit(25)
             .addSnapshotListener { snap, err ->
                 if (err != null) {
-                    Log.w(TAG, "Firestore alarms listener error: ${err.message}")
+                    handleFirestoreError(
+                        context = "Firestore alarms listener",
+                        codeName = err.code.name,
+                        message = err.message ?: err.code.name,
+                        detachDiscovery = false
+                    )
                     return@addSnapshotListener
                 }
                 if (snap == null) return@addSnapshotListener
+                quotaGuard.recordSuccess()
                 val nowServerMs = _snapshot.value.serverNowMs
                 for (doc in snap.documents) {
                     val d = doc.data ?: continue
@@ -1209,16 +1588,22 @@ class RemoteFirebaseDashboardRepository(context: Context) {
 
     private fun attachFirestoreFallbackListeners(uid: String, deviceId: String) {
         val fs = firestore ?: return
-        if (fsTelemetryFallbackReg != null) return
+        if (fsTelemetryFallbackReg != null || quotaGuard.isInCooldown()) return
 
         fsStatusFallbackReg = fs.collection("devices").document(deviceId)
             .collection("status").document("gateway")
             .addSnapshotListener { snap, err ->
                 if (err != null) {
-                    _snapshot.value = _snapshot.value.copy(lastFirestoreError = "FS status fallback: ${err.message}")
+                    handleFirestoreError(
+                        context = "FS status fallback",
+                        codeName = err.code.name,
+                        message = err.message ?: err.code.name,
+                        detachDiscovery = false
+                    )
                     return@addSnapshotListener
                 }
                 if (snap != null && snap.exists()) {
+                    quotaGuard.recordSuccess()
                     val d = snap.data ?: return@addSnapshotListener
                     val status = RemoteGatewayStatus(
                         deviceId = d["deviceId"] as? String ?: deviceId,
@@ -1231,7 +1616,8 @@ class RemoteFirebaseDashboardRepository(context: Context) {
                     )
                     _snapshot.value = _snapshot.value.copy(
                         gatewayStatus = status,
-                        firestoreStatus = "Fallback Active"
+                        firestoreStatus = "Fallback Active",
+                        firestoreQuotaLimited = false
                     )
                 }
             }
@@ -1241,10 +1627,16 @@ class RemoteFirebaseDashboardRepository(context: Context) {
             .collection("telemetry").document("latest")
             .addSnapshotListener { snap, err ->
                 if (err != null) {
-                    _snapshot.value = _snapshot.value.copy(lastFirestoreError = "FS telemetry fallback: ${err.message}")
+                    handleFirestoreError(
+                        context = "FS telemetry fallback",
+                        codeName = err.code.name,
+                        message = err.message ?: err.code.name,
+                        detachDiscovery = false
+                    )
                     return@addSnapshotListener
                 }
                 if (snap != null && snap.exists()) {
+                    quotaGuard.recordSuccess()
                     val d = snap.data ?: return@addSnapshotListener
                     val frame = parseMapTelemetry(deviceId, d, "Firestore")
                     if (frame != null && (frame.ownerUid.isBlank() || frame.ownerUid == uid)) {
@@ -1439,6 +1831,15 @@ class RemoteFirebaseDashboardRepository(context: Context) {
 
     private suspend fun loadFirestoreHistory(uid: String, deviceId: String) {
         val fs = firestore ?: return
+        if (quotaGuard.isInCooldown()) {
+            _snapshot.value = _snapshot.value.copy(
+                isLoadingHistory = false,
+                firestoreStatus = RemoteSyncDefaults.FIRESTORE_STATUS_QUOTA_EXHAUSTED,
+                firestoreQuotaLimited = true,
+                historyError = "Firestore quota exhausted — history paused (${quotaGuard.remainingSeconds()}s cooldown)."
+            )
+            return
+        }
         _snapshot.value = _snapshot.value.copy(isLoadingHistory = true, historyError = null)
         runCatching {
             val snap = try {
@@ -1456,6 +1857,7 @@ class RemoteFirebaseDashboardRepository(context: Context) {
                     .get()
                     .await()
             }
+            quotaGuard.recordSuccess()
             usageTracker.recordFirestoreRead(maxOf(1L, snap.size().toLong()))
             val loaded = ArrayList<TelemetryHistorySample>()
             var seq = 1L
@@ -1486,12 +1888,24 @@ class RemoteFirebaseDashboardRepository(context: Context) {
             _snapshot.value = _snapshot.value.copy(
                 historySamples = merged,
                 isLoadingHistory = false,
-                historyError = null
+                historyError = null,
+                firestoreQuotaLimited = false
             )
         }.onFailure { err ->
+            val codeName = (err as? FirebaseFirestoreException)?.code?.name
+            handleFirestoreError(
+                context = "History fetch unavailable",
+                codeName = codeName,
+                message = err.message ?: codeName ?: "unknown error",
+                detachDiscovery = false
+            )
             _snapshot.value = _snapshot.value.copy(
                 isLoadingHistory = false,
-                historyError = "History fetch unavailable: ${err.message}"
+                historyError = if (isFirestoreQuotaError(codeName, err.message)) {
+                    "Firestore quota exhausted — history paused (${quotaGuard.remainingSeconds()}s cooldown)."
+                } else {
+                    "History fetch unavailable: ${err.message}"
+                }
             )
         }
     }
@@ -1577,7 +1991,7 @@ class RemoteFirebaseDashboardRepository(context: Context) {
 
         val fs = firestore
         var fsOk = false
-        if (fs != null) {
+        if (fs != null && !quotaGuard.isInCooldown()) {
             val fsPayload = mapOf(
                 "commandId" to cmdId,
                 "deviceId" to deviceId,
@@ -1597,10 +2011,16 @@ class RemoteFirebaseDashboardRepository(context: Context) {
                 fs.collection("devices").document(deviceId)
                     .collection("commands").document(cmdId)
                     .set(fsPayload).await()
+                quotaGuard.recordSuccess()
                 usageTracker.recordFirestoreWrite(1L)
                 fsOk = true
             }.onFailure { err ->
-                Log.w(TAG, "Firestore command mirror failed: ${err.message}")
+                val codeName = (err as? FirebaseFirestoreException)?.code?.name
+                if (isFirestoreQuotaError(codeName, err.message)) {
+                    handleFirestoreError("Command mirror", codeName, err.message ?: codeName.orEmpty(), detachDiscovery = false)
+                } else {
+                    Log.w(TAG, "Firestore command mirror failed: ${err.message}")
+                }
             }
         }
 
@@ -1682,6 +2102,7 @@ class RemoteFirebaseDashboardRepository(context: Context) {
             appendLine("RTDB Connected (.info/connected): ${s.rtdbConnected}")
             appendLine("RTDB Server Time Offset: ${s.rtdbServerOffsetMs} ms (init=${s.rtdbOffsetInitialized})")
             appendLine("Firestore Status: ${s.firestoreStatus}")
+            appendLine("Firestore Quota Cooldown: ${if (quotaGuard.isInCooldown()) "${quotaGuard.remainingSeconds()}s remaining" else "Inactive"}")
             appendLine("----------------------------------------")
             appendLine("Selected Gateway Device: ${s.selectedDeviceId ?: "None"} (${s.selectedDeviceName ?: "--"})")
             appendLine("Discovered Devices: ${s.discoveredDevices.size}")
@@ -1711,6 +2132,57 @@ class RemoteFirebaseDashboardRepository(context: Context) {
             appendLine("FCM Push Status: ${s.fcmStatusMessage}")
             appendLine("FCM Token Present: ${!s.fcmRegisteredToken.isNullOrBlank()}")
         }
+    }
+
+    private fun updateDiscoveringState() {
+        _snapshot.value = _snapshot.value.copy(
+            isDiscoveringDevices = rtdbProbeInFlight || fsDiscoveryInFlight
+        )
+    }
+
+    private fun handleFirestoreError(
+        context: String,
+        codeName: String?,
+        message: String,
+        detachDiscovery: Boolean
+    ) {
+        val fullMsg = "$context: $message"
+        Log.w(TAG, fullMsg)
+        if (isFirestoreQuotaError(codeName, message)) {
+            quotaGuard.recordQuotaError(fullMsg)
+            // Stop retry/listener storms on exhausted Firestore while keeping RTDB untouched.
+            if (detachDiscovery || deviceListRegistration != null) {
+                detachDiscoveryListener()
+            }
+            detachFirestoreSecondaryListeners()
+            _snapshot.value = _snapshot.value.copy(
+                firestoreStatus = RemoteSyncDefaults.FIRESTORE_STATUS_QUOTA_EXHAUSTED,
+                firestoreQuotaLimited = true,
+                lastFirestoreError = fullMsg
+            )
+        } else {
+            _snapshot.value = _snapshot.value.copy(
+                firestoreStatus = codeName ?: _snapshot.value.firestoreStatus,
+                lastFirestoreError = fullMsg
+            )
+        }
+    }
+
+    private fun loadCachedDiscoveredDeviceIds(uid: String): List<String> {
+        val raw = prefs.getString("$KEY_VERIFIED_DEVICES_PREFIX$uid", null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).mapNotNull { idx ->
+                arr.optString(idx)?.takeIf { it.isNotBlank() }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun persistDiscoveredDeviceIds(uid: String, ids: List<String>) {
+        val clean = ids.filter { DeviceDiscoveryPolicy.isValidDeviceId(it) }.distinct().take(20)
+        val arr = JSONArray()
+        clean.forEach { arr.put(it) }
+        prefs.edit().putString("$KEY_VERIFIED_DEVICES_PREFIX$uid", arr.toString()).apply()
     }
 
     private fun updateListenerCounts() {

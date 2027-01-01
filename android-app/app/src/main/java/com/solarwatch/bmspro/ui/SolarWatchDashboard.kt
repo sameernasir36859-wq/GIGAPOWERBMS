@@ -1192,10 +1192,36 @@ private fun RemoteGatewayConnectionCard(
                         )
                     }
                 }
+            } else if (!snap.selectedDeviceId.isNullOrBlank()) {
+                Text(
+                    text = buildString {
+                        append("Active gateway: ")
+                        append(snap.selectedDeviceName?.takeIf { it.isNotBlank() } ?: snap.selectedDeviceId)
+                        if (snap.firestoreQuotaLimited) {
+                            append(" · Firestore quota paused (RTDB live)")
+                        }
+                    },
+                    color = if (snap.firestoreQuotaLimited) p.warning else p.positive,
+                    fontSize = 10.sp
+                )
+            } else if (snap.firestoreQuotaLimited) {
+                Text(
+                    text = "Firestore daily read limit reached. Live RTDB sync continues independently — enter a verified gateway Device ID below if needed.",
+                    color = p.warning,
+                    fontSize = 10.sp
+                )
             } else {
                 Text(
                     text = "No gateway devices discovered yet for this account. Ensure your gateway phone has uploaded at least once, or enter its device ID below.",
                     color = p.textMuted,
+                    fontSize = 10.sp
+                )
+            }
+
+            if (!snap.deviceValidationMessage.isNullOrBlank()) {
+                Text(
+                    text = snap.deviceValidationMessage,
+                    color = if (snap.deviceValidationMessage.startsWith("Verifying")) p.accent else p.warning,
                     fontSize = 10.sp
                 )
             }

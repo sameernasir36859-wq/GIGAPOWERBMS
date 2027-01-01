@@ -229,10 +229,30 @@ class LiveDataHealthEvaluatorTest {
         assertEquals(DataHealthLevel.ERROR, rtdbFail.overallLevel)
         assertTrue(rtdbFail.syncErrorDetail!!.contains("Permission denied"))
 
-        val fsFail = LiveDataHealthEvaluator.evaluate(
+        val fsQuotaWithRtdbLive = LiveDataHealthEvaluator.evaluate(
             snap = RemoteDashboardSnapshot(
                 auth = sampleAuth(),
                 rtdbConnected = true,
+                networkAvailable = true,
+                firestoreStatus = "QUOTA_EXHAUSTED",
+                firestoreQuotaLimited = true,
+                lastFirestoreError = "RESOURCE_EXHAUSTED: Quota exceeded",
+                gatewayStatus = sampleGateway(),
+                latestTelemetry = sampleTelemetry()
+            ),
+            serverNowMs = baseNowMs,
+            timeZone = utc
+        )
+        assertEquals(DataHealthLevel.LIVE, fsQuotaWithRtdbLive.firebaseSync.level)
+        assertEquals(DataHealthLevel.LIVE, fsQuotaWithRtdbLive.overallLevel)
+        assertEquals("Synced (RTDB)", fsQuotaWithRtdbLive.firebaseSync.value)
+        assertTrue(fsQuotaWithRtdbLive.firebaseSync.detail.contains("FS quota exceeded"))
+        assertNull(fsQuotaWithRtdbLive.syncErrorDetail)
+
+        val fsFailWhenRtdbOffline = LiveDataHealthEvaluator.evaluate(
+            snap = RemoteDashboardSnapshot(
+                auth = sampleAuth(),
+                rtdbConnected = false,
                 networkAvailable = true,
                 lastFirestoreError = "Quota exceeded",
                 gatewayStatus = sampleGateway(),
@@ -241,8 +261,8 @@ class LiveDataHealthEvaluatorTest {
             serverNowMs = baseNowMs,
             timeZone = utc
         )
-        assertEquals(DataHealthLevel.ERROR, fsFail.firebaseSync.level)
-        assertTrue(fsFail.syncErrorDetail!!.contains("Quota exceeded"))
+        assertEquals(DataHealthLevel.ERROR, fsFailWhenRtdbOffline.firebaseSync.level)
+        assertTrue(fsFailWhenRtdbOffline.syncErrorDetail!!.contains("Quota exceeded"))
 
         val noNet = LiveDataHealthEvaluator.evaluate(
             snap = RemoteDashboardSnapshot(

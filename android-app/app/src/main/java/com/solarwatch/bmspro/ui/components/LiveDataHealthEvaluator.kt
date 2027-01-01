@@ -4,6 +4,8 @@ import com.solarwatch.bmspro.sync.RemoteDashboardSnapshot
 import com.solarwatch.bmspro.sync.RemoteFreshnessEvaluator
 import com.solarwatch.bmspro.sync.RemoteFreshnessInfo
 import com.solarwatch.bmspro.sync.RemoteGatewayHealth
+import com.solarwatch.bmspro.sync.RemoteSyncDefaults
+import com.solarwatch.bmspro.sync.isFirestoreQuotaError
 import com.solarwatch.bmspro.ui.TelemetryFreshnessState
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -158,9 +160,15 @@ object LiveDataHealthEvaluator {
         )
 
         // 3. Firebase Synchronization Status (RTDB + Firestore + Network + Errors)
+        // Firestore quota exhaustion is non-blocking when RTDB is live so live battery telemetry
+        // and gateway health are never falsely downgraded to SYNC ERROR.
+        val fsQuotaDegraded = snap.firestoreQuotaLimited ||
+            snap.firestoreStatus == RemoteSyncDefaults.FIRESTORE_STATUS_QUOTA_EXHAUSTED ||
+            isFirestoreQuotaError(null, snap.lastFirestoreError)
+        val nonBlockingFsQuotaOnly = snap.rtdbConnected && fsQuotaDegraded
         val syncError = listOfNotNull(
             snap.lastRtdbError?.takeIf { it.isNotBlank() }?.let { "RTDB: $it" },
-            snap.lastFirestoreError?.takeIf { it.isNotBlank() }?.let { "Firestore: $it" },
+            snap.lastFirestoreError?.takeIf { it.isNotBlank() && !nonBlockingFsQuotaOnly }?.let { "Firestore: $it" },
             snap.lastError?.takeIf { it.isNotBlank() }
         ).firstOrNull()
         val firebaseLevel = when {
@@ -174,6 +182,7 @@ object LiveDataHealthEvaluator {
             !authenticated -> "Signed Out"
             syncError != null -> "Sync Error"
             !snap.networkAvailable -> "No Network"
+            snap.rtdbConnected && nonBlockingFsQuotaOnly -> "Synced (RTDB)"
             snap.rtdbConnected -> "Synced"
             else -> "Disconnected"
         }
@@ -181,6 +190,7 @@ object LiveDataHealthEvaluator {
             !authenticated -> "Firebase Auth required"
             syncError != null -> syncError
             !snap.networkAvailable -> "Device offline"
+            snap.rtdbConnected && nonBlockingFsQuotaOnly -> "RTDB live · FS quota exceeded (paused)"
             snap.rtdbConnected -> "RTDB live · FS: ${snap.firestoreStatus}"
             else -> "RTDB offline · FS: ${snap.firestoreStatus}"
         }
