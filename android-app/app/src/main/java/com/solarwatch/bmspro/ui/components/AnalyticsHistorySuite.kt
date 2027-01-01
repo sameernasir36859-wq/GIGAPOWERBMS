@@ -1,6 +1,5 @@
 package com.solarwatch.bmspro.ui.components
 
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
@@ -1204,12 +1203,13 @@ private fun ProfessionalHistoryGraphCard(
 
                             // Smart non-clipping floating tooltip overlay
                             val sIdx = selectedIdx
-                            AnimatedVisibility(
+                            androidx.compose.animation.AnimatedVisibility(
                                 visible = sIdx != null && sIdx in visibleWindow.indices,
                                 enter = fadeIn(),
                                 exit = fadeOut()
                             ) {
-                                val sample = if (sIdx != null && sIdx in visibleWindow.indices) visibleWindow[sIdx] else return@AnimatedVisibility
+                                val sample = if (sIdx != null && sIdx in visibleWindow.indices) visibleWindow[sIdx] else null
+                                if (sample != null) {
                                 val padPx = with(LocalDensity.current) { padDp.toPx() }
                                 val innerW = (plotWidthPx - padPx * 2f).coerceAtLeast(1f)
                                 val sampleX = padPx + ((sample.timestampMs - minTs).toFloat() / tsSpan.toFloat()) * innerW
@@ -1293,6 +1293,7 @@ private fun ProfessionalHistoryGraphCard(
                                             )
                                         }
                                     }
+                                }
                                 }
                             }
                         }
@@ -1387,7 +1388,7 @@ private fun computeWindowStats(
         }
     } else {
         samples.forEachIndexed { idx, s ->
-            val v = EnergyAnalyticsEvaluator.readMetricValue(s, metric) ?: return@forEach
+            val v = EnergyAnalyticsEvaluator.readMetricValue(s, metric) ?: return@forEachIndexed
             if (firstVal == null) firstVal = v
             if (v < minVal) { minVal = v; minIdx = idx }
             if (v > maxVal) { maxVal = v; maxIdx = idx }
