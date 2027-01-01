@@ -113,21 +113,31 @@ import com.solarwatch.bmspro.sync.RemoteDashboardSnapshot
 import com.solarwatch.bmspro.sync.RemoteFirebaseDashboardRepository
 import com.solarwatch.bmspro.sync.RemoteFreshnessEvaluator
 import com.solarwatch.bmspro.sync.RemoteGatewayDevice
+import com.solarwatch.bmspro.ui.components.AppSectionKeys
 import com.solarwatch.bmspro.ui.components.BatteryAnalyticsScreen
 import com.solarwatch.bmspro.ui.components.BatteryHealthCard
 import com.solarwatch.bmspro.ui.components.BatteryHealthEvaluator
+import com.solarwatch.bmspro.ui.components.BatteryHealthStatus
 import com.solarwatch.bmspro.ui.components.CellMatrixGridCard
+import com.solarwatch.bmspro.ui.components.CollapsibleSectionCard
 import com.solarwatch.bmspro.ui.components.ConfigCommandCenterSection
+import com.solarwatch.bmspro.ui.components.DataHealthLevel
 import com.solarwatch.bmspro.ui.components.DigitalClockCard
 import com.solarwatch.bmspro.ui.components.EnergyAnalyticsSuite
 import com.solarwatch.bmspro.ui.components.FirebaseUsagePanel
 import com.solarwatch.bmspro.ui.components.LiveDataHealthCard
 import com.solarwatch.bmspro.ui.components.LiveDataHealthEvaluator
 import com.solarwatch.bmspro.ui.components.LiveEnergyFlowHeroCard
+import com.solarwatch.bmspro.ui.components.LocalSectionCollapseController
+import com.solarwatch.bmspro.ui.components.PersistentSectionAlert
+import com.solarwatch.bmspro.ui.components.ScreenSectionControlsBar
+import com.solarwatch.bmspro.ui.components.SectionCollapseController
+import com.solarwatch.bmspro.ui.components.SectionCollapsePreferences
 import com.solarwatch.bmspro.ui.components.ThemeSettingsCard
 import com.solarwatch.bmspro.ui.components.UpdateAvailableBanner
 import com.solarwatch.bmspro.ui.components.UpdateCenterCard
 import com.solarwatch.bmspro.update.AppUpdateCoordinator
+import com.solarwatch.bmspro.update.UpdateCheckStatus
 import com.solarwatch.bmspro.ui.theme.ClockPreferences
 import com.solarwatch.bmspro.ui.theme.GigaPowerThemeId
 import com.solarwatch.bmspro.ui.theme.GigaPowerThemes
@@ -253,7 +263,14 @@ fun SolarWatchDashboardRoot(
     val gatewayHealth = snap.gatewayHealth(serverNowMs)
     val freshness = snap.freshness(serverNowMs)
 
-    CompositionLocalProvider(LocalGigaPowerPalette provides palette) {
+    val sectionController = remember(context) {
+        SectionCollapseController(SectionCollapsePreferences(context))
+    }
+
+    CompositionLocalProvider(
+        LocalGigaPowerPalette provides palette,
+        LocalSectionCollapseController provides sectionController
+    ) {
         MaterialTheme(colorScheme = palette.toMaterialColorScheme()) {
             ModalNavigationDrawer(
                 drawerState = drawerState,
@@ -422,6 +439,23 @@ fun SolarWatchDashboardRoot(
                                 )
                             }
 
+                            val activeSectionKeys = when (activeTab) {
+                                RemoteDashboardTab.OVERVIEW -> AppSectionKeys.OVERVIEW_ALL
+                                RemoteDashboardTab.CELLS -> AppSectionKeys.CELLS_ALL
+                                RemoteDashboardTab.HISTORY -> AppSectionKeys.HISTORY_ALL
+                                RemoteDashboardTab.BATTERY_ANALYTICS -> AppSectionKeys.ANALYTICS_ALL
+                                RemoteDashboardTab.CONTROLS -> AppSectionKeys.CONTROLS_ALL
+                                RemoteDashboardTab.CONFIG -> AppSectionKeys.CONFIG_ALL
+                                RemoteDashboardTab.CONNECTION -> AppSectionKeys.CONNECTION_ALL
+                                RemoteDashboardTab.GATEWAY -> AppSectionKeys.GATEWAY_ALL
+                                RemoteDashboardTab.USAGE -> AppSectionKeys.USAGE_ALL
+                                RemoteDashboardTab.ALARMS -> AppSectionKeys.ALARMS_ALL
+                            }
+                            ScreenSectionControlsBar(
+                                screenTitle = activeTab.fullTitle,
+                                sectionKeys = activeSectionKeys
+                            )
+
                             when (activeTab) {
                                 RemoteDashboardTab.OVERVIEW -> {
                                     DashboardTabContent(
@@ -495,7 +529,8 @@ fun SolarWatchDashboardRoot(
                                     BatteryAnalyticsScreen(
                                         snap = snap,
                                         serverNowMs = serverNowMs,
-                                        onRefreshHistory = { remoteRepo.loadHistoryNow() }
+                                        onRefreshHistory = { remoteRepo.loadHistoryNow() },
+                                        lowSocThresholdPercent = alarmConfig.thresholdSoc
                                     )
                                 }
 
@@ -510,17 +545,45 @@ fun SolarWatchDashboardRoot(
                                 }
 
                                 RemoteDashboardTab.CONFIG -> {
-                                    UpdateCenterCard(
-                                        state = updateState,
-                                        onCheckNow = { resolvedUpdater.checkForUpdates(manual = true) },
-                                        onUpdateNow = { resolvedUpdater.startDownloadAndInstall(onRequestInstallPermission) },
-                                        onRetryInstall = { resolvedUpdater.retryInstallIfReady(onRequestInstallPermission) },
-                                        onCancelDownload = { resolvedUpdater.cancelDownload() },
-                                        onGrantInstallPermission = onRequestInstallPermission,
-                                        onToggleAutoCheck = { enabled -> resolvedUpdater.setAutoCheckEnabled(enabled) },
-                                        onRunBuild4Diagnostic = { resolvedUpdater.runBuild4Diagnostic() },
-                                        onClearDiagnostic = { resolvedUpdater.clearDiagnosticReport() }
-                                    )
+                                    CollapsibleSectionCard(
+                                        sectionKey = AppSectionKeys.CONFIG_APP_UPDATES,
+                                        title = "App Updates & About",
+                                        summary = "v${updateState.installedVersionName} (code ${updateState.installedVersionCode}) · ${updateState.checkStatus.name}",
+                                        badgeText = if (updateState.checkStatus == UpdateCheckStatus.UPDATE_AVAILABLE) "UPDATE" else "APP",
+                                        badgeColor = if (updateState.checkStatus == UpdateCheckStatus.UPDATE_AVAILABLE) palette.warning else palette.accent,
+                                        contentPadding = 10.dp,
+                                        persistentAlertContent = when {
+                                            updateState.checkStatus == UpdateCheckStatus.UPDATE_AVAILABLE && updateState.availableRelease != null -> {
+                                                {
+                                                    PersistentSectionAlert(
+                                                        text = "Update available: v${updateState.availableRelease?.versionName} (code ${updateState.availableRelease?.versionCode}).",
+                                                        accentColor = palette.warning
+                                                    )
+                                                }
+                                            }
+                                            updateState.checkStatus == UpdateCheckStatus.ERROR -> {
+                                                {
+                                                    PersistentSectionAlert(
+                                                        text = "Update check error: ${updateState.statusMessage}",
+                                                        accentColor = palette.danger
+                                                    )
+                                                }
+                                            }
+                                            else -> null
+                                        }
+                                    ) {
+                                        UpdateCenterCard(
+                                            state = updateState,
+                                            onCheckNow = { resolvedUpdater.checkForUpdates(manual = true) },
+                                            onUpdateNow = { resolvedUpdater.startDownloadAndInstall(onRequestInstallPermission) },
+                                            onRetryInstall = { resolvedUpdater.retryInstallIfReady(onRequestInstallPermission) },
+                                            onCancelDownload = { resolvedUpdater.cancelDownload() },
+                                            onGrantInstallPermission = onRequestInstallPermission,
+                                            onToggleAutoCheck = { enabled -> resolvedUpdater.setAutoCheckEnabled(enabled) },
+                                            onRunBuild4Diagnostic = { resolvedUpdater.runBuild4Diagnostic() },
+                                            onClearDiagnostic = { resolvedUpdater.clearDiagnosticReport() }
+                                        )
+                                    }
                                     RemoteConfigControlTab(
                                         snap = snap,
                                         gatewayOnline = gatewayHealth.isOnline,
@@ -528,18 +591,27 @@ fun SolarWatchDashboardRoot(
                                             remoteRepo.submitRemoteCommand(paramId, targetName, prevVal, nextVal)
                                         }
                                     )
-                                    ThemeSettingsCard(
-                                        activeThemeId = activeThemeId,
-                                        clockConfig = clockConfig,
-                                        onSelectTheme = { next ->
-                                            activeThemeId = next
-                                            uiPrefs.saveThemeId(next)
-                                        },
-                                        onUpdateClock = { next ->
-                                            clockConfig = next
-                                            uiPrefs.saveClockPreferences(next)
-                                        }
-                                    )
+                                    CollapsibleSectionCard(
+                                        sectionKey = AppSectionKeys.CONFIG_THEME_CLOCK,
+                                        title = "Appearance & Digital Clock",
+                                        summary = "Theme: ${activeThemeId.displayName} · Clock: ${if (clockConfig.enabled) "ON" else "OFF"}",
+                                        badgeText = "UI",
+                                        badgeColor = palette.accent2,
+                                        contentPadding = 10.dp
+                                    ) {
+                                        ThemeSettingsCard(
+                                            activeThemeId = activeThemeId,
+                                            clockConfig = clockConfig,
+                                            onSelectTheme = { next ->
+                                                activeThemeId = next
+                                                uiPrefs.saveThemeId(next)
+                                            },
+                                            onUpdateClock = { next ->
+                                                clockConfig = next
+                                                uiPrefs.saveClockPreferences(next)
+                                            }
+                                        )
+                                    }
                                 }
 
                                 RemoteDashboardTab.CONNECTION -> {
@@ -852,91 +924,185 @@ private fun DashboardTabContent(
     val cycleDisplay = snap.cycleDisplay(serverNowMs)
 
     // 1. Account & Remote Gateway Selector (Zero Bluetooth controls)
-    RemoteGatewayConnectionCard(
-        snap = snap,
-        serverNowMs = serverNowMs,
-        onSignIn = onSignIn,
-        onSignOut = onSignOut,
-        onRefreshAuth = onRefreshAuth,
-        onRefreshDevices = onRefreshDevices,
-        onSelectDevice = onSelectDevice
-    )
-
-    // 2. Digital Clock Widget
-    DigitalClockCard(config = clockConfig, nowWallMs = serverNowMs)
-
-    // 3. Premium Live Energy Flow & Animated Battery Hero Centerpiece
-    LiveEnergyFlowHeroCard(
-        telemetry = telemetry,
-        gatewayHealth = gw,
-        freshness = fresh,
-        rtdbConnected = snap.rtdbConnected,
-        cycleDisplay = cycleDisplay,
-        serverNowMs = serverNowMs
-    )
-
-    // 5. Compact Audible SOC Alarm Strip
-    Card(
-        colors = CardDefaults.cardColors(containerColor = p.surface),
-        border = BorderStroke(1.dp, if (alarmState.triggered && !alarmState.acknowledged) p.danger else p.border),
-        modifier = Modifier.clickable { onOpenAlarmSettings() }
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = if (alarmConfig.enabled) {
-                        "SOC Alarm Active · <= ${alarmConfig.thresholdSoc}% (re-arm > ${alarmConfig.rearmAboveSoc}%)"
-                    } else {
-                        "SOC Alarm Disabled"
-                    },
-                    color = if (alarmConfig.enabled) p.textPrimary else p.textMuted,
-                    fontWeight = FontWeight.SemiBold,
-                    fontSize = 12.sp
-                )
-                Text(
-                    text = "Sound: $selectedSoundTitle · Tap to configure",
-                    color = p.textMuted,
-                    fontSize = 10.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+    val gatewayError = listOfNotNull(
+        snap.auth.error?.takeIf { it.isNotBlank() },
+        snap.lastError?.takeIf { it.isNotBlank() }
+    ).firstOrNull()
+    val gatewayAlertText = when {
+        !snap.auth.signedIn -> "Sign in with Google required to connect to your BMS gateway."
+        !snap.auth.emailVerified -> "Email verification required by Firebase security rules."
+        !gw.isOnline -> "Gateway offline (${gw.label}) — waiting for heartbeat."
+        gatewayError != null -> gatewayError
+        else -> null
+    }
+    CollapsibleSectionCard(
+        sectionKey = AppSectionKeys.OVERVIEW_GATEWAY_LINK,
+        title = "Account & Gateway Link",
+        summary = "${gw.label} · ${snap.selectedDeviceId ?: "No device"}",
+        badgeText = if (gw.isOnline) "ONLINE" else "OFFLINE",
+        badgeColor = if (gw.isOnline) p.positive else p.warning,
+        borderColor = if (gatewayAlertText != null) p.warning.copy(alpha = 0.55f) else p.border,
+        contentPadding = 10.dp,
+        persistentAlertContent = if (gatewayAlertText != null) {
+            {
+                PersistentSectionAlert(
+                    text = gatewayAlertText,
+                    accentColor = if (!snap.auth.signedIn || !gw.isOnline) p.warning else p.danger
                 )
             }
-            if (alarmPlayback.isPlaying) {
-                Button(
-                    onClick = onStopAlarm,
-                    colors = ButtonDefaults.buttonColors(containerColor = p.danger, contentColor = Color.White),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-                ) { Text("Stop", fontSize = 10.sp) }
-            } else {
-                OutlinedButton(
-                    onClick = onTestAlarm,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-                ) { Text("Test", fontSize = 10.sp) }
+        } else null
+    ) {
+        RemoteGatewayConnectionCard(
+            snap = snap,
+            serverNowMs = serverNowMs,
+            onSignIn = onSignIn,
+            onSignOut = onSignOut,
+            onRefreshAuth = onRefreshAuth,
+            onRefreshDevices = onRefreshDevices,
+            onSelectDevice = onSelectDevice
+        )
+    }
+
+    // 2. Digital Clock Widget
+    CollapsibleSectionCard(
+        sectionKey = AppSectionKeys.OVERVIEW_CLOCK,
+        title = "Digital Clock",
+        summary = if (clockConfig.enabled) "Active · ${clockConfig.format.label}" else "Hidden in preferences",
+        contentPadding = 10.dp
+    ) {
+        DigitalClockCard(config = clockConfig, nowWallMs = serverNowMs)
+    }
+
+    // 3. Premium Live Energy Flow & Animated Battery Hero Centerpiece
+    val flowSummary = buildString {
+        append(socInt?.let { "$it% SOC" } ?: "SOC --")
+        telemetry?.packVoltageV?.takeIf { it.isFinite() }?.let {
+            append(" · ").append(String.format(Locale.US, "%.2fV", it))
+        }
+        currentA?.takeIf { it.isFinite() }?.let {
+            append(" · ").append(String.format(Locale.US, "%+.2fA", it))
+        }
+    }
+    CollapsibleSectionCard(
+        sectionKey = AppSectionKeys.OVERVIEW_LIVE_FLOW,
+        title = "Live Energy Flow",
+        summary = flowSummary,
+        badgeText = when {
+            isCharging -> "CHARGING"
+            isDischarging -> "DISCHARGING"
+            telemetry != null -> "IDLE"
+            else -> "WAIT"
+        },
+        badgeColor = when {
+            isCharging -> p.positive
+            isDischarging -> p.accent
+            else -> p.textMuted
+        },
+        borderColor = if (hasFault) p.danger.copy(alpha = 0.6f) else p.border,
+        contentPadding = 8.dp,
+        persistentAlertContent = if (hasFault) {
+            {
+                PersistentSectionAlert(
+                    text = "JK BMS reports ${telemetry?.alarmCount ?: 0} active alarm(s).",
+                    accentColor = p.danger
+                )
+            }
+        } else null
+    ) {
+        LiveEnergyFlowHeroCard(
+            telemetry = telemetry,
+            gatewayHealth = gw,
+            freshness = fresh,
+            rtdbConnected = snap.rtdbConnected,
+            cycleDisplay = cycleDisplay,
+            serverNowMs = serverNowMs
+        )
+    }
+
+    // 5. Compact Audible SOC Alarm Strip
+    val alarmActive = alarmState.triggered && !alarmState.acknowledged
+    CollapsibleSectionCard(
+        sectionKey = AppSectionKeys.OVERVIEW_ALARM_STRIP,
+        title = "Low-SOC Alarm Status",
+        summary = if (alarmConfig.enabled) "<= ${alarmConfig.thresholdSoc}% · $selectedSoundTitle" else "Disabled",
+        badgeText = if (alarmPlayback.isPlaying) "RINGING" else if (alarmConfig.enabled) "ARMED" else "OFF",
+        badgeColor = if (alarmPlayback.isPlaying || alarmActive) p.danger else if (alarmConfig.enabled) p.positive else p.textMuted,
+        borderColor = if (alarmActive || alarmPlayback.isPlaying) p.danger else p.border,
+        contentPadding = 10.dp,
+        persistentAlertContent = if (alarmActive || alarmPlayback.isPlaying) {
+            {
+                PersistentSectionAlert(
+                    text = if (alarmPlayback.isPlaying) "LOW-BATTERY ALARM RINGING — tap Stop to silence." else "Low-SOC alarm triggered (<= ${alarmConfig.thresholdSoc}%).",
+                    accentColor = p.danger
+                )
+            }
+        } else null
+    ) {
+        Card(
+            colors = CardDefaults.cardColors(containerColor = p.inset),
+            border = BorderStroke(1.dp, if (alarmActive) p.danger else p.border),
+            modifier = Modifier.clickable { onOpenAlarmSettings() }
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (alarmConfig.enabled) {
+                            "SOC Alarm Active · <= ${alarmConfig.thresholdSoc}% (re-arm > ${alarmConfig.rearmAboveSoc}%)"
+                        } else {
+                            "SOC Alarm Disabled"
+                        },
+                        color = if (alarmConfig.enabled) p.textPrimary else p.textMuted,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 12.sp
+                    )
+                    Text(
+                        text = "Sound: $selectedSoundTitle · Tap to configure",
+                        color = p.textMuted,
+                        fontSize = 10.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (alarmPlayback.isPlaying) {
+                    Button(
+                        onClick = onStopAlarm,
+                        colors = ButtonDefaults.buttonColors(containerColor = p.danger, contentColor = Color.White),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                    ) { Text("Stop", fontSize = 10.sp) }
+                } else {
+                    OutlinedButton(
+                        onClick = onTestAlarm,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                    ) { Text("Test", fontSize = 10.sp) }
+                }
             }
         }
     }
 
     // 6. Temperatures & MOSFET Status Card
-    Card(
-        colors = CardDefaults.cardColors(containerColor = p.surface),
-        border = BorderStroke(1.dp, p.border)
+    val mosSummary = buildString {
+        append("MOS ").append(telemetry?.mosfetTempC?.let { String.format(Locale.US, "%.0f°C", it) } ?: "--")
+        append(" · CHG ").append(when (telemetry?.chargeMosfetOn) { true -> "ON"; false -> "OFF"; null -> "--" })
+        append(" · DSG ").append(when (telemetry?.dischargeMosfetOn) { true -> "ON"; false -> "OFF"; null -> "--" })
+    }
+    CollapsibleSectionCard(
+        sectionKey = AppSectionKeys.OVERVIEW_THERMAL,
+        title = "Thermal & Protection Status",
+        summary = mosSummary,
+        badgeText = if (telemetry?.isBalancingActive == true) "BALANCING" else "OK",
+        badgeColor = if (telemetry?.isBalancingActive == true) p.warning else p.positive,
+        contentPadding = 12.dp
     ) {
         Column(
-            modifier = Modifier.padding(14.dp),
+            modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text(
-                text = "Thermal & Protection Status",
-                color = p.textPrimary,
-                fontWeight = FontWeight.Bold,
-                fontSize = 13.sp
-            )
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 KpiBox(
                     modifier = Modifier.weight(1f),
@@ -1022,7 +1188,34 @@ private fun DashboardTabContent(
             freshness = fresh
         )
     }
-    LiveDataHealthCard(assessment = liveHealth)
+    val liveHealthAlert = liveHealth.overallLevel in setOf(
+        DataHealthLevel.WARNING,
+        DataHealthLevel.OFFLINE,
+        DataHealthLevel.ERROR,
+        DataHealthLevel.DISCONNECTED
+    )
+    CollapsibleSectionCard(
+        sectionKey = AppSectionKeys.OVERVIEW_LIVE_HEALTH,
+        title = "Live Data Health Monitor",
+        summary = "${liveHealth.overallBadgeLabel} · ${fresh.label}",
+        badgeText = liveHealth.overallBadgeLabel,
+        badgeColor = when (liveHealth.overallLevel) {
+            DataHealthLevel.LIVE -> p.positive
+            DataHealthLevel.WARNING -> p.warning
+            else -> p.danger
+        },
+        contentPadding = 10.dp,
+        persistentAlertContent = if (liveHealthAlert) {
+            {
+                PersistentSectionAlert(
+                    text = liveHealth.overallSummary,
+                    accentColor = if (liveHealth.overallLevel == DataHealthLevel.WARNING) p.warning else p.danger
+                )
+            }
+        } else null
+    ) {
+        LiveDataHealthCard(assessment = liveHealth)
+    }
 
     // 6b. Battery Health & Cell Balance Monitor (genuine 8S telemetry & configured BMS thresholds)
     val healthAssessment = remember(
@@ -1042,26 +1235,73 @@ private fun DashboardTabContent(
             isDischarging = isDischarging
         )
     }
-    BatteryHealthCard(assessment = healthAssessment)
+    val batteryHealthAlert = healthAssessment.overallStatus == BatteryHealthStatus.CRITICAL ||
+        healthAssessment.overallStatus == BatteryHealthStatus.WARNING
+    CollapsibleSectionCard(
+        sectionKey = AppSectionKeys.OVERVIEW_BATTERY_HEALTH,
+        title = "Battery Health & Cell Balance",
+        summary = healthAssessment.deltaMv?.let {
+            "${healthAssessment.overallStatus.label} · Δ ${String.format(Locale.US, "%.0f mV", it)}"
+        } ?: healthAssessment.overallStatus.label,
+        badgeText = healthAssessment.overallStatus.label,
+        badgeColor = when (healthAssessment.overallStatus) {
+            BatteryHealthStatus.NORMAL -> p.positive
+            BatteryHealthStatus.WARNING, BatteryHealthStatus.STALE -> p.warning
+            BatteryHealthStatus.CRITICAL -> p.danger
+            else -> p.textMuted
+        },
+        borderColor = if (healthAssessment.overallStatus == BatteryHealthStatus.CRITICAL) p.danger.copy(alpha = 0.6f) else p.border,
+        contentPadding = 10.dp,
+        persistentAlertContent = if (batteryHealthAlert) {
+            {
+                PersistentSectionAlert(
+                    text = healthAssessment.statusSummary,
+                    accentColor = if (healthAssessment.overallStatus == BatteryHealthStatus.CRITICAL) p.danger else p.warning
+                )
+            }
+        } else null
+    ) {
+        BatteryHealthCard(assessment = healthAssessment)
+    }
 
     // 7. Advanced Graphical 8-Cell Voltage Matrix
-    CellMatrixGridCard(
-        assessment = healthAssessment,
-        telemetry = telemetry,
-        showThermalProbes = false
-    )
+    CollapsibleSectionCard(
+        sectionKey = AppSectionKeys.OVERVIEW_CELL_MATRIX,
+        title = "8-Cell Voltage Matrix",
+        summary = healthAssessment.deltaMv?.let {
+            "${healthAssessment.validCellCount} cells · Δ ${String.format(Locale.US, "%.0f mV", it)}"
+        } ?: "${healthAssessment.validCellCount} cell(s)",
+        badgeText = healthAssessment.deltaMv?.let { "${it.roundToInt()}mV" },
+        badgeColor = if ((healthAssessment.deltaMv ?: 0.0) >= 80.0) p.warning else p.positive,
+        contentPadding = 10.dp
+    ) {
+        CellMatrixGridCard(
+            assessment = healthAssessment,
+            telemetry = telemetry,
+            showThermalProbes = false
+        )
+    }
 
     // 8. Interactive Live Graphs (Firestore History + Live RTDB Stream)
-    EnergyAnalyticsSuite(
-        samples = snap.historySamples,
-        preferences = graphConfig,
-        onUpdatePreferences = onUpdateGraph,
-        isLoadingHistory = snap.isLoadingHistory,
-        historyError = snap.historyError,
-        onRefreshHistory = onRefreshHistory,
-        nowWallMs = serverNowMs,
-        showAnalyticsSummary = false
-    )
+    CollapsibleSectionCard(
+        sectionKey = AppSectionKeys.OVERVIEW_TELEMETRY_GRAPH,
+        title = "Telemetry Graph & Trends",
+        summary = "${snap.historySamples.size} pts · ${graphConfig.range.label} · ${graphConfig.metric.label}",
+        badgeText = graphConfig.range.label,
+        badgeColor = p.accent,
+        contentPadding = 10.dp
+    ) {
+        EnergyAnalyticsSuite(
+            samples = snap.historySamples,
+            preferences = graphConfig,
+            onUpdatePreferences = onUpdateGraph,
+            isLoadingHistory = snap.isLoadingHistory,
+            historyError = snap.historyError,
+            onRefreshHistory = onRefreshHistory,
+            nowWallMs = serverNowMs,
+            showAnalyticsSummary = false
+        )
+    }
 }
 
 @Composable
@@ -1314,51 +1554,60 @@ private fun GatewayMonitorTab(
     val fresh = snap.freshness(serverNowMs)
 
     // 1. Remote Gateway Monitor (Read-only telemetry monitor — no Start/Stop Gateway!)
-    Card(
-        colors = CardDefaults.cardColors(containerColor = p.surface),
-        border = BorderStroke(1.dp, p.border)
-    ) {
-        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "Existing Gateway Monitor",
-                    color = p.textPrimary,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 14.sp
-                )
-                IconButton(onClick = onRefreshGateway) {
-                    Icon(Icons.Rounded.Refresh, contentDescription = "Refresh", tint = p.accent)
-                }
+    CollapsibleSectionCard(
+        sectionKey = AppSectionKeys.GATEWAY_MONITOR,
+        title = "Existing Gateway Monitor",
+        summary = "${gw.label} · ${fresh.label}",
+        badgeText = if (gw.isOnline) "ONLINE" else "OFFLINE",
+        badgeColor = if (gw.isOnline) p.positive else p.warning,
+        borderColor = if (!gw.isOnline || !snap.lastError.isNullOrBlank()) p.warning.copy(alpha = 0.55f) else p.border,
+        trailingHeaderContent = {
+            IconButton(onClick = onRefreshGateway, modifier = Modifier.size(32.dp)) {
+                Icon(Icons.Rounded.Refresh, contentDescription = "Refresh", tint = p.accent, modifier = Modifier.size(18.dp))
             }
-            Text(
-                text = "Monitoring your separate Android Gateway mobile phone via Firebase. This dashboard never acts as a Bluetooth gateway.",
-                color = p.textMuted,
-                fontSize = 11.sp
-            )
-            DiagRow("Gateway Device ID", snap.selectedDeviceId ?: "None selected")
-            DiagRow("Gateway Status", gw.label)
-            DiagRow("Gateway-Reported BMS", gw.bmsLinkLabel)
-            DiagRow("Last Heartbeat", formatCloudTime(snap.gatewayStatus?.updatedAtMs))
-            DiagRow("Last Telemetry Packet", formatCloudTime(snap.latestTelemetry?.updatedAtMs))
-            DiagRow("Telemetry Freshness", fresh.label)
-            DiagRow("Stream Frequency", "${String.format(Locale.US, "%.2f", snap.streamHz)} Hz")
-            DiagRow("Session Packets", snap.packetsReceivedSession.toString())
-            DiagRow("Active Cloud Source", snap.latestTelemetry?.source ?: "Waiting")
-            DiagRow("Sync / Cloud Error", snap.lastError ?: "None")
-        }
+        },
+        persistentAlertContent = if (!gw.isOnline || !snap.lastError.isNullOrBlank()) {
+            {
+                PersistentSectionAlert(
+                    text = snap.lastError?.takeIf { it.isNotBlank() } ?: "Gateway is offline (${gw.label}).",
+                    accentColor = if (!snap.lastError.isNullOrBlank()) p.danger else p.warning
+                )
+            }
+        } else null
+    ) {
+        Text(
+            text = "Monitoring your separate Android Gateway mobile phone via Firebase. This dashboard never acts as a Bluetooth gateway.",
+            color = p.textMuted,
+            fontSize = 11.sp
+        )
+        DiagRow("Gateway Device ID", snap.selectedDeviceId ?: "None selected")
+        DiagRow("Gateway Status", gw.label)
+        DiagRow("Gateway-Reported BMS", gw.bmsLinkLabel)
+        DiagRow("Last Heartbeat", formatCloudTime(snap.gatewayStatus?.updatedAtMs))
+        DiagRow("Last Telemetry Packet", formatCloudTime(snap.latestTelemetry?.updatedAtMs))
+        DiagRow("Telemetry Freshness", fresh.label)
+        DiagRow("Stream Frequency", "${String.format(Locale.US, "%.2f", snap.streamHz)} Hz")
+        DiagRow("Session Packets", snap.packetsReceivedSession.toString())
+        DiagRow("Active Cloud Source", snap.latestTelemetry?.source ?: "Waiting")
+        DiagRow("Sync / Cloud Error", snap.lastError ?: "None")
     }
 
     // 2. All 4 Themes + Digital Clock Settings
-    ThemeSettingsCard(
-        activeThemeId = activeThemeId,
-        clockConfig = clockConfig,
-        onSelectTheme = onSelectTheme,
-        onUpdateClock = onUpdateClock
-    )
+    CollapsibleSectionCard(
+        sectionKey = AppSectionKeys.GATEWAY_THEME_CLOCK,
+        title = "Appearance & Digital Clock",
+        summary = "Theme: ${activeThemeId.displayName}",
+        badgeText = "UI",
+        badgeColor = p.accent2,
+        contentPadding = 10.dp
+    ) {
+        ThemeSettingsCard(
+            activeThemeId = activeThemeId,
+            clockConfig = clockConfig,
+            onSelectTheme = onSelectTheme,
+            onUpdateClock = onUpdateClock
+        )
+    }
 }
 
 @Composable
@@ -1390,242 +1639,267 @@ private fun AlarmSettingsTab(
 ) {
     val p = LocalGigaPowerPalette.current
 
-    // Dedicated Native Android Audible SOC Alarm Settings Tab
-    Card(
-        colors = CardDefaults.cardColors(containerColor = p.surface),
-        border = BorderStroke(1.dp, if (alarmPlayback.isPlaying) p.danger else p.border)
+    // 1. Audible Low-Battery SOC Alarm
+    CollapsibleSectionCard(
+        sectionKey = AppSectionKeys.ALARMS_SOC_SETTINGS,
+        title = "Audible Low-Battery SOC Alarm",
+        summary = if (alarmConfig.enabled) "<= ${alarmConfig.thresholdSoc}% · re-arm > ${alarmConfig.rearmAboveSoc}%" else "Disabled",
+        badgeText = if (alarmPlayback.isPlaying) "RINGING" else if (alarmConfig.enabled) "ON" else "OFF",
+        badgeColor = if (alarmPlayback.isPlaying) p.danger else if (alarmConfig.enabled) p.positive else p.textMuted,
+        borderColor = if (alarmPlayback.isPlaying) p.danger else p.border,
+        persistentAlertContent = if (alarmPlayback.isPlaying || (alarmState.triggered && !alarmState.acknowledged)) {
+            {
+                PersistentSectionAlert(
+                    text = if (alarmPlayback.isPlaying) "LOW-BATTERY ALARM RINGING — tap Stop Alarm below or in header." else "Low-SOC alarm triggered at ${alarmState.lastTriggeredSoc ?: "--"}%.",
+                    accentColor = p.danger
+                )
+            }
+        } else null
     ) {
-        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "Audible Low-Battery SOC Alarm",
-                        color = p.textPrimary,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 14.sp
-                    )
-                    Text(
-                        text = "Uses phone alarm stream (USAGE_ALARM) on fresh live gateway telemetry.",
-                        color = p.textMuted,
-                        fontSize = 10.sp
-                    )
-                }
-                Switch(
-                    checked = alarmConfig.enabled,
-                    onCheckedChange = { onSaveAlarmConfig(alarmConfig.copy(enabled = it)) }
-                )
-            }
-
-            // Threshold & Re-arm steppers
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text("Trigger SOC <= ${alarmConfig.thresholdSoc}%", color = p.textPrimary, fontSize = 12.sp)
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    OutlinedButton(
-                        onClick = {
-                            val next = (alarmConfig.thresholdSoc - 1).coerceIn(1, 99)
-                            onSaveAlarmConfig(alarmConfig.copy(thresholdSoc = next, rearmAboveSoc = maxOf(next, alarmConfig.rearmAboveSoc)))
-                        },
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
-                    ) { Text("-") }
-                    OutlinedButton(
-                        onClick = {
-                            val next = (alarmConfig.thresholdSoc + 1).coerceIn(1, 99)
-                            onSaveAlarmConfig(alarmConfig.copy(thresholdSoc = next, rearmAboveSoc = maxOf(next, alarmConfig.rearmAboveSoc)))
-                        },
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
-                    ) { Text("+") }
-                }
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text("Re-arm SOC > ${alarmConfig.rearmAboveSoc}%", color = p.textPrimary, fontSize = 12.sp)
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    OutlinedButton(
-                        onClick = {
-                            val next = (alarmConfig.rearmAboveSoc - 1).coerceIn(alarmConfig.thresholdSoc, 100)
-                            onSaveAlarmConfig(alarmConfig.copy(rearmAboveSoc = next))
-                        },
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
-                    ) { Text("-") }
-                    OutlinedButton(
-                        onClick = {
-                            val next = (alarmConfig.rearmAboveSoc + 1).coerceIn(alarmConfig.thresholdSoc, 100)
-                            onSaveAlarmConfig(alarmConfig.copy(rearmAboveSoc = next))
-                        },
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
-                    ) { Text("+") }
-                }
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text("Audible Sound", color = p.textPrimary, fontSize = 12.sp)
-                Switch(checked = alarmConfig.soundEnabled, onCheckedChange = { onSaveAlarmConfig(alarmConfig.copy(soundEnabled = it)) })
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text("Vibration Alert", color = p.textPrimary, fontSize = 12.sp)
-                Switch(checked = alarmConfig.vibrationEnabled, onCheckedChange = { onSaveAlarmConfig(alarmConfig.copy(vibrationEnabled = it)) })
-            }
-
-            // Native Android Alarm Sound Picker
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(p.inset, RoundedCornerShape(10.dp))
-                    .border(1.dp, p.border, RoundedCornerShape(10.dp))
-                    .padding(10.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Icon(Icons.Rounded.VolumeUp, contentDescription = null, tint = p.accent, modifier = Modifier.size(18.dp))
-                    Text("Alarm Sound Selection", color = p.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
-                }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "Selected: $selectedSoundTitle",
-                    color = p.accent,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 11.sp
-                )
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(onClick = onPickAlarmSound, modifier = Modifier.weight(1f)) {
-                        Text("Choose Sound", fontSize = 11.sp)
-                    }
-                    if (alarmPlayback.isPlaying) {
-                        Button(
-                            onClick = onStopAlarm,
-                            colors = ButtonDefaults.buttonColors(containerColor = p.danger, contentColor = Color.White),
-                            modifier = Modifier.weight(1f)
-                        ) { Text("Stop Alarm", fontSize = 11.sp) }
-                    } else {
-                        OutlinedButton(onClick = onTestAlarm, modifier = Modifier.weight(1f)) {
-                            Text("Test Alarm", fontSize = 11.sp)
-                        }
-                    }
-                }
-                Text(
-                    text = volumeInfo.guidanceText,
-                    color = if (volumeInfo.isMutedOrZero || volumeInfo.dndActive) p.warning else p.textMuted,
-                    fontSize = 10.sp
-                )
-                Text(
-                    text = "Status: ${alarmPlayback.statusMessage} · Threshold Sync: $alarmSyncMessage",
+                    text = "Uses phone alarm stream (USAGE_ALARM) on fresh live gateway telemetry.",
                     color = p.textMuted,
-                    fontSize = 9.sp
-                )
-            }
-
-            if (alarmState.lastTriggeredAtMs > 0L) {
-                Text(
-                    text = "Last triggered: ${formatCloudTime(alarmState.lastTriggeredAtMs)} at ${alarmState.lastTriggeredSoc ?: "--"}%${if (alarmState.acknowledged) " (acknowledged)" else ""}",
-                    color = p.textMuted,
-                    fontFamily = FontFamily.Monospace,
                     fontSize = 10.sp
                 )
             }
+            Switch(
+                checked = alarmConfig.enabled,
+                onCheckedChange = { onSaveAlarmConfig(alarmConfig.copy(enabled = it)) }
+            )
+        }
 
-            // Always-On Background Firebase & Push Alarm Continuity Controls
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(p.inset, RoundedCornerShape(10.dp))
-                    .border(1.dp, if (monitorServiceRunning && batteryExempt) p.positive.copy(alpha = 0.5f) else p.border, RoundedCornerShape(10.dp))
-                    .padding(10.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Background Alarm Continuity",
-                            color = p.textPrimary,
-                            fontWeight = FontWeight.SemiBold,
-                            fontSize = 12.sp
-                        )
-                        Text(
-                            text = if (monitorServiceRunning) "Foreground Monitor: ACTIVE" else "Foreground Monitor: INACTIVE",
-                            color = if (monitorServiceRunning) p.positive else p.warning,
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 10.sp
-                        )
-                    }
-                    if (!monitorServiceRunning) {
-                        OutlinedButton(
-                            onClick = onEnsureMonitorService,
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
-                        ) { Text("Start", fontSize = 10.sp) }
-                    }
-                }
-                Text(
-                    text = "FCM Cloud Wakeup: $fcmStatusMessage",
-                    color = p.textMuted,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 10.sp
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("Auto-Start Monitoring on Boot", color = p.textPrimary, fontSize = 11.sp)
-                    Switch(checked = autoStartBoot, onCheckedChange = onToggleAutoStartOnBoot)
-                }
-                Text(
-                    text = oemBackgroundGuidance,
-                    color = if (batteryExempt) p.textMuted else p.warning,
-                    fontSize = 10.sp
-                )
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
-                        onClick = onRequestIgnoreBatteryOptimizations,
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Text(
-                            text = if (batteryExempt) "Battery: Unrestricted" else "Allow Unrestricted Battery",
-                            fontSize = 10.sp,
-                            maxLines = 1
-                        )
-                    }
-                    OutlinedButton(onClick = onOpenBatterySettings, modifier = Modifier.weight(1f)) {
-                        Text("Background & Autostart", fontSize = 10.sp, maxLines = 1)
-                    }
-                }
-            }
-
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                OutlinedButton(onClick = onOpenSoundSettings, modifier = Modifier.weight(1f)) {
-                    Text("Sound Settings", fontSize = 10.sp, maxLines = 1)
-                }
+        // Threshold & Re-arm steppers
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("Trigger SOC <= ${alarmConfig.thresholdSoc}%", color = p.textPrimary, fontSize = 12.sp)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 OutlinedButton(
-                    onClick = if (hasNotifPermission) onOpenNotificationSettings else onRequestNotificationPermission,
+                    onClick = {
+                        val next = (alarmConfig.thresholdSoc - 1).coerceIn(1, 99)
+                        onSaveAlarmConfig(alarmConfig.copy(thresholdSoc = next, rearmAboveSoc = maxOf(next, alarmConfig.rearmAboveSoc)))
+                    },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+                ) { Text("-") }
+                OutlinedButton(
+                    onClick = {
+                        val next = (alarmConfig.thresholdSoc + 1).coerceIn(1, 99)
+                        onSaveAlarmConfig(alarmConfig.copy(thresholdSoc = next, rearmAboveSoc = maxOf(next, alarmConfig.rearmAboveSoc)))
+                    },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+                ) { Text("+") }
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("Re-arm SOC > ${alarmConfig.rearmAboveSoc}%", color = p.textPrimary, fontSize = 12.sp)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                OutlinedButton(
+                    onClick = {
+                        val next = (alarmConfig.rearmAboveSoc - 1).coerceIn(alarmConfig.thresholdSoc, 100)
+                        onSaveAlarmConfig(alarmConfig.copy(rearmAboveSoc = next))
+                    },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+                ) { Text("-") }
+                OutlinedButton(
+                    onClick = {
+                        val next = (alarmConfig.rearmAboveSoc + 1).coerceIn(alarmConfig.thresholdSoc, 100)
+                        onSaveAlarmConfig(alarmConfig.copy(rearmAboveSoc = next))
+                    },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+                ) { Text("+") }
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("Audible Sound", color = p.textPrimary, fontSize = 12.sp)
+            Switch(checked = alarmConfig.soundEnabled, onCheckedChange = { onSaveAlarmConfig(alarmConfig.copy(soundEnabled = it)) })
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("Vibration Alert", color = p.textPrimary, fontSize = 12.sp)
+            Switch(checked = alarmConfig.vibrationEnabled, onCheckedChange = { onSaveAlarmConfig(alarmConfig.copy(vibrationEnabled = it)) })
+        }
+
+        if (alarmState.lastTriggeredAtMs > 0L) {
+            Text(
+                text = "Last triggered: ${formatCloudTime(alarmState.lastTriggeredAtMs)} at ${alarmState.lastTriggeredSoc ?: "--"}%${if (alarmState.acknowledged) " (acknowledged)" else ""}",
+                color = p.textMuted,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 10.sp
+            )
+        }
+    }
+
+    // 2. Native Android Alarm Sound Picker
+    CollapsibleSectionCard(
+        sectionKey = AppSectionKeys.ALARMS_SOUND_PICKER,
+        title = "Alarm Sound Selection",
+        summary = selectedSoundTitle,
+        badgeText = if (volumeInfo.isMutedOrZero || volumeInfo.dndActive) "WARN" else "READY",
+        badgeColor = if (volumeInfo.isMutedOrZero || volumeInfo.dndActive) p.warning else p.positive,
+        persistentAlertContent = if (volumeInfo.isMutedOrZero || volumeInfo.dndActive) {
+            {
+                PersistentSectionAlert(
+                    text = volumeInfo.guidanceText,
+                    accentColor = p.warning
+                )
+            }
+        } else null
+    ) {
+        Text(
+            text = "Selected: $selectedSoundTitle",
+            color = p.accent,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 11.sp
+        )
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(onClick = onPickAlarmSound, modifier = Modifier.weight(1f)) {
+                Text("Choose Sound", fontSize = 11.sp)
+            }
+            if (alarmPlayback.isPlaying) {
+                Button(
+                    onClick = onStopAlarm,
+                    colors = ButtonDefaults.buttonColors(containerColor = p.danger, contentColor = Color.White),
                     modifier = Modifier.weight(1f)
-                ) {
-                    Text(if (hasNotifPermission) "Notifications" else "Allow Alerts", fontSize = 10.sp, maxLines = 1)
+                ) { Text("Stop Alarm", fontSize = 11.sp) }
+            } else {
+                OutlinedButton(onClick = onTestAlarm, modifier = Modifier.weight(1f)) {
+                    Text("Test Alarm", fontSize = 11.sp)
                 }
-                OutlinedButton(onClick = onOpenAppSettings, modifier = Modifier.weight(1f)) {
-                    Text("App Info", fontSize = 10.sp, maxLines = 1)
-                }
+            }
+        }
+        Text(
+            text = volumeInfo.guidanceText,
+            color = if (volumeInfo.isMutedOrZero || volumeInfo.dndActive) p.warning else p.textMuted,
+            fontSize = 10.sp
+        )
+        Text(
+            text = "Status: ${alarmPlayback.statusMessage} · Threshold Sync: $alarmSyncMessage",
+            color = p.textMuted,
+            fontSize = 9.sp
+        )
+    }
+
+    // 3. Always-On Background Firebase & Push Alarm Continuity Controls
+    CollapsibleSectionCard(
+        sectionKey = AppSectionKeys.ALARMS_BACKGROUND,
+        title = "Background Alarm Continuity",
+        summary = if (monitorServiceRunning) "Monitor Active · ${if (batteryExempt) "Unrestricted" else "Optimized"}" else "Monitor Inactive",
+        badgeText = if (monitorServiceRunning && batteryExempt) "OK" else "WARN",
+        badgeColor = if (monitorServiceRunning && batteryExempt) p.positive else p.warning,
+        borderColor = if (monitorServiceRunning && batteryExempt) p.positive.copy(alpha = 0.5f) else p.warning.copy(alpha = 0.5f),
+        persistentAlertContent = if (!monitorServiceRunning || !batteryExempt) {
+            {
+                PersistentSectionAlert(
+                    text = if (!monitorServiceRunning) "Foreground alarm monitor is INACTIVE — tap Start to keep alerts reliable." else "Battery optimization is enabled — alarms may be delayed in background.",
+                    accentColor = p.warning
+                )
+            }
+        } else null
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = if (monitorServiceRunning) "Foreground Monitor: ACTIVE" else "Foreground Monitor: INACTIVE",
+                color = if (monitorServiceRunning) p.positive else p.warning,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 10.sp,
+                modifier = Modifier.weight(1f)
+            )
+            if (!monitorServiceRunning) {
+                OutlinedButton(
+                    onClick = onEnsureMonitorService,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+                ) { Text("Start", fontSize = 10.sp) }
+            }
+        }
+        Text(
+            text = "FCM Cloud Wakeup: $fcmStatusMessage",
+            color = p.textMuted,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 10.sp
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("Auto-Start Monitoring on Boot", color = p.textPrimary, fontSize = 11.sp)
+            Switch(checked = autoStartBoot, onCheckedChange = onToggleAutoStartOnBoot)
+        }
+        Text(
+            text = oemBackgroundGuidance,
+            color = if (batteryExempt) p.textMuted else p.warning,
+            fontSize = 10.sp
+        )
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(
+                onClick = onRequestIgnoreBatteryOptimizations,
+                modifier = Modifier.weight(1f)
+            ) {
+                Text(
+                    text = if (batteryExempt) "Battery: Unrestricted" else "Allow Unrestricted Battery",
+                    fontSize = 10.sp,
+                    maxLines = 1
+                )
+            }
+            OutlinedButton(onClick = onOpenBatterySettings, modifier = Modifier.weight(1f)) {
+                Text("Background & Autostart", fontSize = 10.sp, maxLines = 1)
+            }
+        }
+    }
+
+    // 4. Permissions & System Shortcuts
+    CollapsibleSectionCard(
+        sectionKey = AppSectionKeys.ALARMS_SYSTEM_ACTIONS,
+        title = "Permissions & System Settings",
+        summary = if (hasNotifPermission) "Notifications allowed" else "Notification permission needed",
+        badgeText = if (hasNotifPermission) "OK" else "ACTION",
+        badgeColor = if (hasNotifPermission) p.positive else p.warning,
+        persistentAlertContent = if (!hasNotifPermission) {
+            {
+                PersistentSectionAlert(
+                    text = "Notification permission is required for audible background alerts.",
+                    accentColor = p.warning
+                )
+            }
+        } else null
+    ) {
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            OutlinedButton(onClick = onOpenSoundSettings, modifier = Modifier.weight(1f)) {
+                Text("Sound Settings", fontSize = 10.sp, maxLines = 1)
+            }
+            OutlinedButton(
+                onClick = if (hasNotifPermission) onOpenNotificationSettings else onRequestNotificationPermission,
+                modifier = Modifier.weight(1f)
+            ) {
+                Text(if (hasNotifPermission) "Notifications" else "Allow Alerts", fontSize = 10.sp, maxLines = 1)
+            }
+            OutlinedButton(onClick = onOpenAppSettings, modifier = Modifier.weight(1f)) {
+                Text("App Info", fontSize = 10.sp, maxLines = 1)
             }
         }
     }
@@ -1647,50 +1921,58 @@ private fun DiagnosticsTab(
     val fresh = snap.freshness(serverNowMs)
     val lastCmd = snap.remoteCommands.firstOrNull()
 
-    Card(
-        colors = CardDefaults.cardColors(containerColor = p.surface),
-        border = BorderStroke(1.dp, p.border)
+    val lastDiagError = listOfNotNull(
+        snap.lastError?.takeIf { it.isNotBlank() },
+        snap.lastRtdbError?.takeIf { it.isNotBlank() },
+        snap.lastFirestoreError?.takeIf { it.isNotBlank() }
+    ).firstOrNull()
+    CollapsibleSectionCard(
+        sectionKey = AppSectionKeys.GATEWAY_DIAGNOSTICS,
+        title = "Remote Cloud Diagnostics",
+        summary = "${gw.label} · ${snap.packetsReceivedSession} pkts",
+        badgeText = if (lastDiagError != null) "ERROR" else "INFO",
+        badgeColor = if (lastDiagError != null) p.danger else p.accent,
+        persistentAlertContent = if (lastDiagError != null) {
+            {
+                PersistentSectionAlert(
+                    text = lastDiagError,
+                    accentColor = p.danger
+                )
+            }
+        } else null
     ) {
-        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(
-                text = "Remote Cloud Diagnostics",
-                color = p.textPrimary,
-                fontWeight = FontWeight.Bold,
-                fontSize = 14.sp
-            )
-            DiagRow("Architecture", "Remote Firebase Client (No BLE)")
-            DiagRow("Auth Signed In", if (snap.auth.signedIn) "Yes (${snap.auth.email ?: "user"})" else "No")
-            DiagRow("Email Verified", if (snap.auth.emailVerified) "Verified" else "Unverified")
-            DiagRow("Auth UID", snap.auth.uid ?: "None")
-            DiagRow("Network Available", if (snap.networkAvailable) "Yes" else "No")
-            DiagRow("RTDB Connected", if (snap.rtdbConnected) "Connected" else "Disconnected")
-            DiagRow("RTDB Clock Offset", "${snap.rtdbServerOffsetMs} ms")
-            DiagRow("Firestore Status", snap.firestoreStatus)
-            DiagRow("Selected Gateway", snap.selectedDeviceId ?: "None")
-            DiagRow("Gateway Health", gw.label)
-            DiagRow("Gateway Heartbeat", formatCloudTime(snap.gatewayStatus?.updatedAtMs))
-            DiagRow("Telemetry Sub", fresh.label)
-            DiagRow("Last Packet", formatCloudTime(snap.latestTelemetry?.updatedAtMs))
-            DiagRow("Packets (Session)", snap.packetsReceivedSession.toString())
-            DiagRow(
-                "Last Command Ack",
-                lastCmd?.let { "${it.paramId}: ${RemoteFreshnessEvaluator.commandStatusLabel(it.status)}" } ?: "None"
-            )
-            DiagRow("Last Error", snap.lastError ?: "None")
-            DiagRow("Last RTDB Error", snap.lastRtdbError ?: "None")
-            DiagRow("Last Firestore Error", snap.lastFirestoreError ?: "None")
-            DiagRow("Background Service", if (monitorServiceRunning) "Active (remoteMessaging)" else "Inactive")
-            DiagRow("Battery Optimization", if (batteryExempt) "Unrestricted" else "Optimized (May Throttle)")
-            DiagRow("Auto-Start Boot", if (autoStartBoot) "Enabled" else "Disabled")
-            DiagRow("FCM Push Status", snap.fcmStatusMessage)
+        DiagRow("Architecture", "Remote Firebase Client (No BLE)")
+        DiagRow("Auth Signed In", if (snap.auth.signedIn) "Yes (${snap.auth.email ?: "user"})" else "No")
+        DiagRow("Email Verified", if (snap.auth.emailVerified) "Verified" else "Unverified")
+        DiagRow("Auth UID", snap.auth.uid ?: "None")
+        DiagRow("Network Available", if (snap.networkAvailable) "Yes" else "No")
+        DiagRow("RTDB Connected", if (snap.rtdbConnected) "Connected" else "Disconnected")
+        DiagRow("RTDB Clock Offset", "${snap.rtdbServerOffsetMs} ms")
+        DiagRow("Firestore Status", snap.firestoreStatus)
+        DiagRow("Selected Gateway", snap.selectedDeviceId ?: "None")
+        DiagRow("Gateway Health", gw.label)
+        DiagRow("Gateway Heartbeat", formatCloudTime(snap.gatewayStatus?.updatedAtMs))
+        DiagRow("Telemetry Sub", fresh.label)
+        DiagRow("Last Packet", formatCloudTime(snap.latestTelemetry?.updatedAtMs))
+        DiagRow("Packets (Session)", snap.packetsReceivedSession.toString())
+        DiagRow(
+            "Last Command Ack",
+            lastCmd?.let { "${it.paramId}: ${RemoteFreshnessEvaluator.commandStatusLabel(it.status)}" } ?: "None"
+        )
+        DiagRow("Last Error", snap.lastError ?: "None")
+        DiagRow("Last RTDB Error", snap.lastRtdbError ?: "None")
+        DiagRow("Last Firestore Error", snap.lastFirestoreError ?: "None")
+        DiagRow("Background Service", if (monitorServiceRunning) "Active (remoteMessaging)" else "Inactive")
+        DiagRow("Battery Optimization", if (batteryExempt) "Unrestricted" else "Optimized (May Throttle)")
+        DiagRow("Auto-Start Boot", if (autoStartBoot) "Enabled" else "Disabled")
+        DiagRow("FCM Push Status", snap.fcmStatusMessage)
 
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = { onShare(reportText) }, modifier = Modifier.weight(1f)) {
-                    Text("Share Report", fontSize = 11.sp)
-                }
-                OutlinedButton(onClick = { onCopy(reportText) }, modifier = Modifier.weight(1f)) {
-                    Text("Copy Report", fontSize = 11.sp)
-                }
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(onClick = { onShare(reportText) }, modifier = Modifier.weight(1f)) {
+                Text("Share Report", fontSize = 11.sp)
+            }
+            OutlinedButton(onClick = { onCopy(reportText) }, modifier = Modifier.weight(1f)) {
+                Text("Copy Report", fontSize = 11.sp)
             }
         }
     }
@@ -1726,13 +2008,50 @@ private fun CellMatrixTab(
         )
     }
 
-    CellMatrixGridCard(
-        assessment = assessment,
-        telemetry = telemetry,
-        showThermalProbes = true
-    )
+    val p = LocalGigaPowerPalette.current
+    val healthAlert = assessment.overallStatus == BatteryHealthStatus.CRITICAL ||
+        assessment.overallStatus == BatteryHealthStatus.WARNING
+    CollapsibleSectionCard(
+        sectionKey = AppSectionKeys.CELLS_MATRIX,
+        title = "8-Cell Voltage Matrix & Thermal Probes",
+        summary = assessment.deltaMv?.let {
+            "${assessment.validCellCount} cells · Δ ${String.format(Locale.US, "%.0f mV", it)}"
+        } ?: "${assessment.validCellCount} cell(s)",
+        badgeText = assessment.deltaMv?.let { "${it.roundToInt()}mV" },
+        badgeColor = if ((assessment.deltaMv ?: 0.0) >= 80.0) p.warning else p.positive,
+        contentPadding = 10.dp
+    ) {
+        CellMatrixGridCard(
+            assessment = assessment,
+            telemetry = telemetry,
+            showThermalProbes = true
+        )
+    }
 
-    BatteryHealthCard(assessment = assessment)
+    CollapsibleSectionCard(
+        sectionKey = AppSectionKeys.CELLS_HEALTH,
+        title = "Battery Health & Cell Balance",
+        summary = assessment.overallStatus.label,
+        badgeText = assessment.overallStatus.label,
+        badgeColor = when (assessment.overallStatus) {
+            BatteryHealthStatus.NORMAL -> p.positive
+            BatteryHealthStatus.WARNING, BatteryHealthStatus.STALE -> p.warning
+            BatteryHealthStatus.CRITICAL -> p.danger
+            else -> p.textMuted
+        },
+        borderColor = if (assessment.overallStatus == BatteryHealthStatus.CRITICAL) p.danger.copy(alpha = 0.6f) else p.border,
+        contentPadding = 10.dp,
+        persistentAlertContent = if (healthAlert) {
+            {
+                PersistentSectionAlert(
+                    text = assessment.statusSummary,
+                    accentColor = if (assessment.overallStatus == BatteryHealthStatus.CRITICAL) p.danger else p.warning
+                )
+            }
+        } else null
+    ) {
+        BatteryHealthCard(assessment = assessment)
+    }
 }
 
 @Composable
@@ -1757,60 +2076,68 @@ private fun HistoryAndExportsTab(
         }
     }
 
-    Card(
-        colors = CardDefaults.cardColors(containerColor = p.surface),
-        border = BorderStroke(1.dp, p.border)
-    ) {
-        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "History & Exports (${samples.size} samples)",
-                    color = p.textPrimary,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 14.sp
-                )
-                IconButton(onClick = onRefreshHistory) {
-                    Icon(Icons.Rounded.Refresh, contentDescription = "Refresh history", tint = p.accent)
-                }
+    CollapsibleSectionCard(
+        sectionKey = AppSectionKeys.HISTORY_EXPORTS,
+        title = "History & Exports",
+        summary = "${samples.size} samples ready for CSV export",
+        badgeText = "${samples.size}",
+        badgeColor = p.accent,
+        trailingHeaderContent = {
+            IconButton(onClick = onRefreshHistory, modifier = Modifier.size(32.dp)) {
+                Icon(Icons.Rounded.Refresh, contentDescription = "Refresh history", tint = p.accent, modifier = Modifier.size(18.dp))
             }
-            Text(
-                text = "Loaded from Firestore history & live RTDB stream via your existing gateway.",
-                color = p.textMuted,
-                fontSize = 11.sp
-            )
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(
-                    onClick = { onShareExport(csvPayload) },
-                    enabled = samples.isNotEmpty(),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Text("Export CSV", fontSize = 11.sp)
-                }
-                OutlinedButton(
-                    onClick = { onCopyExport(csvPayload) },
-                    enabled = samples.isNotEmpty(),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Text("Copy CSV", fontSize = 11.sp)
-                }
+        },
+        persistentAlertContent = if (!snap.historyError.isNullOrBlank()) {
+            {
+                PersistentSectionAlert(
+                    text = snap.historyError,
+                    accentColor = p.warning
+                )
+            }
+        } else null
+    ) {
+        Text(
+            text = "Loaded from Firestore history & live RTDB stream via your existing gateway.",
+            color = p.textMuted,
+            fontSize = 11.sp
+        )
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(
+                onClick = { onShareExport(csvPayload) },
+                enabled = samples.isNotEmpty(),
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("Export CSV", fontSize = 11.sp)
+            }
+            OutlinedButton(
+                onClick = { onCopyExport(csvPayload) },
+                enabled = samples.isNotEmpty(),
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("Copy CSV", fontSize = 11.sp)
             }
         }
     }
 
-    EnergyAnalyticsSuite(
-        samples = samples,
-        preferences = graphConfig,
-        onUpdatePreferences = onUpdateGraph,
-        isLoadingHistory = snap.isLoadingHistory,
-        historyError = snap.historyError,
-        onRefreshHistory = onRefreshHistory,
-        nowWallMs = serverNowMs,
-        showAnalyticsSummary = true
-    )
+    CollapsibleSectionCard(
+        sectionKey = AppSectionKeys.HISTORY_ANALYTICS_SUITE,
+        title = "Telemetry Graph & Summary",
+        summary = "${samples.size} pts · ${graphConfig.range.label} · ${graphConfig.metric.label}",
+        badgeText = graphConfig.range.label,
+        badgeColor = p.accent2,
+        contentPadding = 10.dp
+    ) {
+        EnergyAnalyticsSuite(
+            samples = samples,
+            preferences = graphConfig,
+            onUpdatePreferences = onUpdateGraph,
+            isLoadingHistory = snap.isLoadingHistory,
+            historyError = snap.historyError,
+            onRefreshHistory = onRefreshHistory,
+            nowWallMs = serverNowMs,
+            showAnalyticsSummary = true
+        )
+    }
 }
 
 @Composable
@@ -1827,86 +2154,95 @@ private fun RemoteControlsTab(
     var confirmPhrase by remember { mutableStateOf("") }
     var statusNote by remember { mutableStateOf<String?>(null) }
 
-    Card(
-        colors = CardDefaults.cardColors(containerColor = p.surface),
-        border = BorderStroke(1.dp, if (gatewayOnline) p.accent else p.warning)
+    val mosControlSummary = buildString {
+        append("CHG ").append(when (t?.chargeMosfetOn) { true -> "ON"; false -> "OFF"; null -> "--" })
+        append(" · DSG ").append(when (t?.dischargeMosfetOn) { true -> "ON"; false -> "OFF"; null -> "--" })
+        append(" · BAL ").append(when (t?.balancerEnabled) { true -> "ON"; false -> "OFF"; null -> "--" })
+    }
+    CollapsibleSectionCard(
+        sectionKey = AppSectionKeys.CONTROLS_MOSFET,
+        title = "Remote Battery Controls",
+        summary = mosControlSummary,
+        badgeText = if (gatewayOnline) "READY" else "OFFLINE",
+        badgeColor = if (gatewayOnline) p.positive else p.danger,
+        borderColor = if (gatewayOnline) p.accent else p.warning,
+        persistentAlertContent = if (!canSend) {
+            {
+                PersistentSectionAlert(
+                    text = when {
+                        !snap.auth.signedIn -> "Sign in required to send remote MOSFET commands."
+                        !snap.auth.emailVerified -> "Email verification required to send commands."
+                        !gatewayOnline -> "Gateway offline — remote controls locked."
+                        else -> "Controls temporarily unavailable."
+                    },
+                    accentColor = p.warning
+                )
+            }
+        } else null
     ) {
-        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text("Remote Battery Controls", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                StatusChip(
-                    text = if (gatewayOnline) "GATEWAY READY" else "OFFLINE",
-                    color = if (gatewayOnline) p.positive else p.danger
-                )
-            }
-            Text(
-                text = "Commands route through Firebase → Existing Gateway → JK BMS and wait for verified readback.",
-                color = p.textMuted,
-                fontSize = 10.sp
+        Text(
+            text = "Commands route through Firebase → Existing Gateway → JK BMS and wait for verified readback.",
+            color = p.textMuted,
+            fontSize = 10.sp
+        )
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            RemoteSwitchTile(
+                modifier = Modifier.weight(1f),
+                label = "CHARGE MOS",
+                isOn = t?.chargeMosfetOn,
+                enabled = canSend && t?.chargeMosfetOn != null,
+                accent = p.positive,
+                onClick = {
+                    val cur = t?.chargeMosfetOn ?: return@RemoteSwitchTile
+                    confirmPhrase = ""
+                    pendingToggle = Triple("charge_mosfet", "Charge MOSFET", !cur)
+                }
             )
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                RemoteSwitchTile(
-                    modifier = Modifier.weight(1f),
-                    label = "CHARGE MOS",
-                    isOn = t?.chargeMosfetOn,
-                    enabled = canSend && t?.chargeMosfetOn != null,
-                    accent = p.positive,
-                    onClick = {
-                        val cur = t?.chargeMosfetOn ?: return@RemoteSwitchTile
-                        confirmPhrase = ""
-                        pendingToggle = Triple("charge_mosfet", "Charge MOSFET", !cur)
-                    }
-                )
-                RemoteSwitchTile(
-                    modifier = Modifier.weight(1f),
-                    label = "DISCHG MOS",
-                    isOn = t?.dischargeMosfetOn,
-                    enabled = canSend && t?.dischargeMosfetOn != null,
-                    accent = p.accent,
-                    onClick = {
-                        val cur = t?.dischargeMosfetOn ?: return@RemoteSwitchTile
-                        confirmPhrase = ""
-                        pendingToggle = Triple("discharge_mosfet", "Discharge MOSFET", !cur)
-                    }
-                )
-                RemoteSwitchTile(
-                    modifier = Modifier.weight(1f),
-                    label = "BALANCER",
-                    isOn = t?.balancerEnabled,
-                    enabled = canSend && t?.balancerEnabled != null,
-                    accent = p.warning,
-                    onClick = {
-                        val cur = t?.balancerEnabled ?: return@RemoteSwitchTile
-                        confirmPhrase = ""
-                        pendingToggle = Triple("balancer_enabled", "Active Balancer", !cur)
-                    }
-                )
-            }
-            statusNote?.let {
-                Text(it, color = p.accent, fontFamily = FontFamily.Monospace, fontSize = 10.sp)
-            }
+            RemoteSwitchTile(
+                modifier = Modifier.weight(1f),
+                label = "DISCHG MOS",
+                isOn = t?.dischargeMosfetOn,
+                enabled = canSend && t?.dischargeMosfetOn != null,
+                accent = p.accent,
+                onClick = {
+                    val cur = t?.dischargeMosfetOn ?: return@RemoteSwitchTile
+                    confirmPhrase = ""
+                    pendingToggle = Triple("discharge_mosfet", "Discharge MOSFET", !cur)
+                }
+            )
+            RemoteSwitchTile(
+                modifier = Modifier.weight(1f),
+                label = "BALANCER",
+                isOn = t?.balancerEnabled,
+                enabled = canSend && t?.balancerEnabled != null,
+                accent = p.warning,
+                onClick = {
+                    val cur = t?.balancerEnabled ?: return@RemoteSwitchTile
+                    confirmPhrase = ""
+                    pendingToggle = Triple("balancer_enabled", "Active Balancer", !cur)
+                }
+            )
+        }
+        statusNote?.let {
+            Text(it, color = p.accent, fontFamily = FontFamily.Monospace, fontSize = 10.sp)
         }
     }
 
-    Card(
-        colors = CardDefaults.cardColors(containerColor = p.surface),
-        border = BorderStroke(1.dp, p.border)
+    CollapsibleSectionCard(
+        sectionKey = AppSectionKeys.CONTROLS_HISTORY,
+        title = "Command Status & Acknowledgements",
+        summary = if (snap.remoteCommands.isEmpty()) "No session commands" else "${snap.remoteCommands.size} command(s)",
+        badgeText = "${snap.remoteCommands.size}",
+        badgeColor = p.accent2
     ) {
-        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text("Command Status & Acknowledgements", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 13.sp)
-            if (snap.remoteCommands.isEmpty()) {
-                Text("No remote commands sent in this session.", color = p.textMuted, fontSize = 11.sp)
-            } else {
-                snap.remoteCommands.take(15).forEach { cmd ->
-                    DiagRow(
-                        label = "${cmd.targetName} (${cmd.previousValue} → ${cmd.requestedValue})",
-                        value = "${RemoteFreshnessEvaluator.commandStatusLabel(cmd.status)}${cmd.verifiedValue?.let { " · $it" } ?: ""}"
-                    )
-                }
+        if (snap.remoteCommands.isEmpty()) {
+            Text("No remote commands sent in this session.", color = p.textMuted, fontSize = 11.sp)
+        } else {
+            snap.remoteCommands.take(15).forEach { cmd ->
+                DiagRow(
+                    label = "${cmd.targetName} (${cmd.previousValue} → ${cmd.requestedValue})",
+                    value = "${RemoteFreshnessEvaluator.commandStatusLabel(cmd.status)}${cmd.verifiedValue?.let { " · $it" } ?: ""}"
+                )
             }
         }
     }
@@ -1965,29 +2301,51 @@ private fun ConnectionTab(
     val gw = snap.gatewayHealth(serverNowMs)
     val fresh = snap.freshness(serverNowMs)
 
-    RemoteGatewayConnectionCard(
-        snap = snap,
-        serverNowMs = serverNowMs,
-        onSignIn = onSignIn,
-        onSignOut = onSignOut,
-        onRefreshAuth = onRefreshAuth,
-        onRefreshDevices = onRefreshDevices,
-        onSelectDevice = onSelectDevice
-    )
-
-    Card(
-        colors = CardDefaults.cardColors(containerColor = p.surface),
-        border = BorderStroke(1.dp, p.border)
+    val connAlert = when {
+        !snap.auth.signedIn -> "Sign in required to access Firebase telemetry."
+        !snap.auth.emailVerified -> "Email verification required."
+        !gw.isOnline -> "Existing gateway is offline (${gw.label})."
+        !snap.rtdbConnected -> "Firebase RTDB disconnected."
+        else -> null
+    }
+    CollapsibleSectionCard(
+        sectionKey = AppSectionKeys.CONNECTION_GATEWAY,
+        title = "Account & Gateway Connection",
+        summary = "${gw.label} · ${snap.selectedDeviceId ?: "No device"}",
+        badgeText = if (gw.isOnline) "ONLINE" else "OFFLINE",
+        badgeColor = if (gw.isOnline) p.positive else p.warning,
+        borderColor = if (connAlert != null) p.warning.copy(alpha = 0.55f) else p.border,
+        contentPadding = 10.dp,
+        persistentAlertContent = if (connAlert != null) {
+            {
+                PersistentSectionAlert(text = connAlert, accentColor = p.warning)
+            }
+        } else null
     ) {
-        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text("Connection Summary", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 13.sp)
-            DiagRow("Firebase RTDB", if (snap.rtdbConnected) "Connected" else "Disconnected")
-            DiagRow("Firestore", snap.firestoreStatus)
-            DiagRow("Existing Gateway", gw.label)
-            DiagRow("Battery BMS Link", gw.bmsLinkLabel)
-            DiagRow("Last Telemetry", formatCloudTime(snap.latestTelemetry?.updatedAtMs))
-            DiagRow("Data Freshness", fresh.label)
-        }
+        RemoteGatewayConnectionCard(
+            snap = snap,
+            serverNowMs = serverNowMs,
+            onSignIn = onSignIn,
+            onSignOut = onSignOut,
+            onRefreshAuth = onRefreshAuth,
+            onRefreshDevices = onRefreshDevices,
+            onSelectDevice = onSelectDevice
+        )
+    }
+
+    CollapsibleSectionCard(
+        sectionKey = AppSectionKeys.CONNECTION_SUMMARY,
+        title = "Connection Summary",
+        summary = "RTDB ${if (snap.rtdbConnected) "ON" else "OFF"} · ${fresh.label}",
+        badgeText = if (snap.rtdbConnected) "LINKED" else "WAIT",
+        badgeColor = if (snap.rtdbConnected) p.positive else p.warning
+    ) {
+        DiagRow("Firebase RTDB", if (snap.rtdbConnected) "Connected" else "Disconnected")
+        DiagRow("Firestore", snap.firestoreStatus)
+        DiagRow("Existing Gateway", gw.label)
+        DiagRow("Battery BMS Link", gw.bmsLinkLabel)
+        DiagRow("Last Telemetry", formatCloudTime(snap.latestTelemetry?.updatedAtMs))
+        DiagRow("Data Freshness", fresh.label)
     }
 }
 

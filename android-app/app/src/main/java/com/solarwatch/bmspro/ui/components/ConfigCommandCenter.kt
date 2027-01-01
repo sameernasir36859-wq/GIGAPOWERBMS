@@ -250,61 +250,103 @@ fun ConfigCommandCenterSection(
         ConfigCommandCenterPresenter.categoryCountMap(AndroidBmsParameterCatalog.ALL_PARAMS)
     }
 
+    val sectionController = LocalSectionCollapseController.current
+
     Column(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         // 1. Hero Command Center Header
-        CommandCenterHeroCard(
-            tokens = t,
-            gatewayOnline = gatewayOnline,
-            chemistryLabel = snap.activeConfig?.chemistry?.takeIf { it.isNotBlank() }?.uppercase(Locale.US),
-            cellCountLabel = cellCountLabel,
-            activeConfigUpdatedMs = snap.activeConfig?.updatedAtMs,
-            serverNowMs = snap.serverNowMs,
-            queueCounts = queueCounts,
-            disabledReason = disabledReason,
-            syncError = syncError,
-            lastCommandMessage = snap.lastCommandMessage
-        )
+        CollapsibleSectionCard(
+            sectionKey = AppSectionKeys.CONFIG_COMMAND_HERO,
+            title = "Config Command Center",
+            summary = listOfNotNull(
+                snap.activeConfig?.chemistry?.takeIf { it.isNotBlank() }?.uppercase(Locale.US),
+                cellCountLabel,
+                if (gatewayOnline) "Gateway Ready" else "Gateway Offline"
+            ).joinToString(" · "),
+            badgeText = if (gatewayOnline) "READY" else "LOCKED",
+            badgeColor = if (gatewayOnline) t.emeraldBright else t.amber,
+            borderColor = if (!syncError.isNullOrBlank()) t.red.copy(alpha = 0.6f) else null,
+            contentPadding = 10.dp,
+            persistentAlertContent = if (!syncError.isNullOrBlank() || !disabledReason.isNullOrBlank()) {
+                {
+                    PersistentSectionAlert(
+                        text = syncError ?: disabledReason.orEmpty(),
+                        accentColor = if (!syncError.isNullOrBlank()) t.red else t.amber
+                    )
+                }
+            } else null
+        ) {
+            CommandCenterHeroCard(
+                tokens = t,
+                gatewayOnline = gatewayOnline,
+                chemistryLabel = snap.activeConfig?.chemistry?.takeIf { it.isNotBlank() }?.uppercase(Locale.US),
+                cellCountLabel = cellCountLabel,
+                activeConfigUpdatedMs = snap.activeConfig?.updatedAtMs,
+                serverNowMs = snap.serverNowMs,
+                queueCounts = queueCounts,
+                disabledReason = disabledReason,
+                syncError = syncError,
+                lastCommandMessage = snap.lastCommandMessage
+            )
+        }
 
         // 2. Remote MOSFET & Balancer Quick Control Deck
-        MosfetControlDeckCard(
-            tokens = t,
-            chargeOn = snap.latestTelemetry?.chargeMosfetOn,
-            dischargeOn = snap.latestTelemetry?.dischargeMosfetOn,
-            balancerOn = snap.latestTelemetry?.balancerEnabled,
-            canSend = canSend,
-            disabledReason = disabledReason,
-            commands = snap.remoteCommands,
-            onToggleCharge = {
-                val nextOn = !(snap.latestTelemetry?.chargeMosfetOn ?: true)
-                pendingMosfetToggle = Triple("charge_mosfet", "Charge MOSFET", nextOn)
-                cutoffConfirmText = ""
-            },
-            onToggleDischarge = {
-                val nextOn = !(snap.latestTelemetry?.dischargeMosfetOn ?: true)
-                pendingMosfetToggle = Triple("discharge_mosfet", "Discharge MOSFET", nextOn)
-                cutoffConfirmText = ""
-            },
-            onToggleBalancer = {
-                val prev = snap.latestTelemetry?.balancerEnabled ?: false
-                val nextOn = !prev
-                scope.launch {
-                    onDispatchCommand("balancer_enabled", "Active Balancer", prev.toString(), nextOn.toString())
+        CollapsibleSectionCard(
+            sectionKey = AppSectionKeys.CONFIG_MOSFET_DECK,
+            title = "MOSFET & Balancer Quick Deck",
+            summary = "CHG ${when (snap.latestTelemetry?.chargeMosfetOn) { true -> "ON"; false -> "OFF"; null -> "--" }} · DSG ${when (snap.latestTelemetry?.dischargeMosfetOn) { true -> "ON"; false -> "OFF"; null -> "--" }} · BAL ${when (snap.latestTelemetry?.balancerEnabled) { true -> "ON"; false -> "OFF"; null -> "--" }}",
+            badgeText = if (canSend) "LIVE" else "LOCKED",
+            badgeColor = if (canSend) t.emeraldBright else t.amber,
+            contentPadding = 10.dp
+        ) {
+            MosfetControlDeckCard(
+                tokens = t,
+                chargeOn = snap.latestTelemetry?.chargeMosfetOn,
+                dischargeOn = snap.latestTelemetry?.dischargeMosfetOn,
+                balancerOn = snap.latestTelemetry?.balancerEnabled,
+                canSend = canSend,
+                disabledReason = disabledReason,
+                commands = snap.remoteCommands,
+                onToggleCharge = {
+                    val nextOn = !(snap.latestTelemetry?.chargeMosfetOn ?: true)
+                    pendingMosfetToggle = Triple("charge_mosfet", "Charge MOSFET", nextOn)
+                    cutoffConfirmText = ""
+                },
+                onToggleDischarge = {
+                    val nextOn = !(snap.latestTelemetry?.dischargeMosfetOn ?: true)
+                    pendingMosfetToggle = Triple("discharge_mosfet", "Discharge MOSFET", nextOn)
+                    cutoffConfirmText = ""
+                },
+                onToggleBalancer = {
+                    val prev = snap.latestTelemetry?.balancerEnabled ?: false
+                    val nextOn = !prev
+                    scope.launch {
+                        onDispatchCommand("balancer_enabled", "Active Balancer", prev.toString(), nextOn.toString())
+                    }
                 }
-            }
-        )
+            )
+        }
 
         // 3. Modern Category Navigation & Filter Strip
-        CategoryNavigationSection(
-            tokens = t,
-            selectedCategory = selectedCategory,
-            categoryCounts = categoryCounts,
-            onSelectCategory = { selectedCategory = it },
-            selectedFilter = selectedFilter,
-            onSelectFilter = { selectedFilter = it }
-        )
+        CollapsibleSectionCard(
+            sectionKey = AppSectionKeys.CONFIG_CATEGORIES,
+            title = "Categories & Filters",
+            summary = "${selectedCategory.label} · ${selectedFilter.label}",
+            badgeText = selectedCategory.label.uppercase(Locale.US),
+            badgeColor = t.cyanBright,
+            contentPadding = 10.dp
+        ) {
+            CategoryNavigationSection(
+                tokens = t,
+                selectedCategory = selectedCategory,
+                categoryCounts = categoryCounts,
+                onSelectCategory = { selectedCategory = it },
+                selectedFilter = selectedFilter,
+                onSelectFilter = { selectedFilter = it }
+            )
+        }
 
         // 4. Parameter Cards List
         val paramsInCat = remember(selectedCategory) {
@@ -321,39 +363,16 @@ fun ConfigCommandCenterSection(
             }
         }
 
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 2.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Icon(
-                        imageVector = iconForCategory(selectedCategory),
-                        contentDescription = null,
-                        tint = t.cyanBright,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Text(
-                        text = "${selectedCategory.label} Parameters",
-                        color = t.textPrimary,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 13.sp
-                    )
-                }
-                Text(
-                    text = "${filteredParams.size} of ${paramsInCat.size}",
-                    color = t.textMuted,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 11.sp
-                )
-            }
-
+        CollapsibleSectionCard(
+            sectionKey = AppSectionKeys.CONFIG_PARAMETERS,
+            title = "${selectedCategory.label} Parameters",
+            summary = "${filteredParams.size} of ${paramsInCat.size} shown",
+            badgeText = "${filteredParams.size}/${paramsInCat.size}",
+            badgeColor = t.cyanBright,
+            icon = iconForCategory(selectedCategory),
+            iconTint = t.cyanBright,
+            contentPadding = 10.dp
+        ) {
             if (filteredParams.isEmpty()) {
                 Surface(
                     color = t.cardBg,
@@ -416,13 +435,17 @@ fun ConfigCommandCenterSection(
             }
         }
 
-        // 5. Remote Command Queue & Lifecycle Tracker
+        // 5. Remote Command Queue & Lifecycle Tracker (persisted across restarts)
+        val queueExpandedPersisted = sectionController.isExpanded(AppSectionKeys.CONFIG_COMMAND_QUEUE)
         CommandQueueLifecycleCard(
             tokens = t,
             commands = snap.remoteCommands,
             counts = queueCounts,
-            expanded = queueExpanded,
-            onToggleExpanded = { queueExpanded = !queueExpanded }
+            expanded = queueExpandedPersisted,
+            onToggleExpanded = {
+                sectionController.toggle(AppSectionKeys.CONFIG_COMMAND_QUEUE)
+                queueExpanded = sectionController.isExpanded(AppSectionKeys.CONFIG_COMMAND_QUEUE)
+            }
         )
     }
 

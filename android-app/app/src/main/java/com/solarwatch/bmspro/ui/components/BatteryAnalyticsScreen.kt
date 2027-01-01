@@ -88,7 +88,8 @@ fun BatteryAnalyticsScreen(
     snap: RemoteDashboardSnapshot,
     serverNowMs: Long,
     onRefreshHistory: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    lowSocThresholdPercent: Int? = null
 ) {
     val p = LocalGigaPowerPalette.current
     val gw = snap.gatewayHealth(serverNowMs)
@@ -113,6 +114,31 @@ fun BatteryAnalyticsScreen(
             freshnessState = fresh.state,
             freshnessLabel = fresh.label,
             reportedSamplingHz = snap.gatewayStatus?.samplingHz ?: snap.streamHz.takeIf { it > 0.0 },
+            nowMs = serverNowMs
+        )
+    }
+
+    val intelligence = remember(
+        snap.latestTelemetry,
+        snap.historySamples,
+        snap.activeConfig,
+        snap.gatewayStatus,
+        fresh.state,
+        fresh.label,
+        gw.isOnline,
+        lowSocThresholdPercent,
+        analytics.socCapacity,
+        serverNowMs / 5000L
+    ) {
+        BatteryIntelligenceEngine.analyze(
+            telemetry = snap.latestTelemetry,
+            rawHistory = snap.historySamples,
+            activeConfig = snap.activeConfig,
+            gatewayHealth = gw,
+            freshnessState = fresh.state,
+            freshnessLabel = fresh.label,
+            lowSocThresholdPercent = lowSocThresholdPercent,
+            existingSocCapacityReport = analytics.socCapacity,
             nowMs = serverNowMs
         )
     }
@@ -231,54 +257,153 @@ fun BatteryAnalyticsScreen(
 
         // A. Battery Overview
         if (selectedSection == BatteryAnalyticsSectionFilter.ALL || selectedSection == BatteryAnalyticsSectionFilter.OVERVIEW) {
-            BatteryOverviewSectionCard(overview = analytics.overview, p = p)
+            UpgradedBatteryOverviewSection(overview = intelligence.overview, p = p)
         }
 
         // Alerts summary surfaced near top when viewing ALL or ALERTS
         if (selectedSection == BatteryAnalyticsSectionFilter.ALERTS ||
             (selectedSection == BatteryAnalyticsSectionFilter.ALL && analytics.alerts.isNotEmpty())
         ) {
-            AnalyticsAlertsCard(alerts = analytics.alerts, p = p)
+            val criticalCount = analytics.alerts.count { it.severity == AnalyticsAlertSeverity.CRITICAL }
+            val topAlert = analytics.alerts.firstOrNull()
+            CollapsibleSectionCard(
+                sectionKey = AppSectionKeys.ANALYTICS_ALERTS,
+                title = "Analytics Alerts",
+                summary = if (analytics.alerts.isEmpty()) "No active alerts" else "${analytics.alerts.size} active (${criticalCount} critical)",
+                badgeText = if (analytics.alerts.isEmpty()) "OK" else "${analytics.alerts.size}",
+                badgeColor = if (criticalCount > 0) p.danger else if (analytics.alerts.isNotEmpty()) p.warning else p.positive,
+                icon = if (analytics.alerts.isEmpty()) Icons.Rounded.CheckCircle else Icons.Rounded.WarningAmber,
+                iconTint = if (criticalCount > 0) p.danger else if (analytics.alerts.isNotEmpty()) p.warning else p.positive,
+                borderColor = if (criticalCount > 0) p.danger.copy(alpha = 0.6f) else if (analytics.alerts.isNotEmpty()) p.warning.copy(alpha = 0.5f) else p.border,
+                persistentAlertContent = if (topAlert != null) {
+                    {
+                        PersistentSectionAlert(
+                            text = "${topAlert.title}: ${topAlert.detail}",
+                            accentColor = if (criticalCount > 0) p.danger else p.warning
+                        )
+                    }
+                } else null
+            ) {
+                AnalyticsAlertsCard(alerts = analytics.alerts, p = p)
+            }
         }
 
         // B. Energy Analytics
         if (selectedSection == BatteryAnalyticsSectionFilter.ALL || selectedSection == BatteryAnalyticsSectionFilter.ENERGY) {
-            EnergyAnalyticsCard(energy = analytics.energy, p = p)
+            UpgradedEnergyAnalyticsSection(
+                overview = intelligence.overview,
+                energyByRange = intelligence.energyByRange,
+                p = p
+            )
         }
 
         // C. Voltage Sag Analysis
         if (selectedSection == BatteryAnalyticsSectionFilter.ALL || selectedSection == BatteryAnalyticsSectionFilter.SAG) {
-            VoltageSagCard(sag = analytics.voltageSag, p = p)
+            val sagSummary = if (analytics.voltageSag.hasMeasurement && analytics.voltageSag.voltageDropV != null) {
+                "Drop ${String.format(Locale.US, "%.2f V", analytics.voltageSag.voltageDropV)} (${String.format(Locale.US, "%.1f%%", analytics.voltageSag.voltageDropPercent ?: 0.0)})"
+            } else {
+                analytics.voltageSag.statusNote
+            }
+            CollapsibleSectionCard(
+                sectionKey = AppSectionKeys.ANALYTICS_VOLTAGE_SAG,
+                title = "C. Voltage Sag Analysis",
+                summary = sagSummary,
+                badgeText = if (analytics.voltageSag.hasMeasurement) "MEAS" else "WAIT",
+                badgeColor = if (analytics.voltageSag.hasMeasurement) p.accent else p.textMuted,
+                icon = Icons.Rounded.TrendingDown,
+                iconTint = if (analytics.voltageSag.hasMeasurement) p.accent else p.textMuted
+            ) {
+                VoltageSagCard(sag = analytics.voltageSag, p = p)
+            }
         }
 
         // D. Individual Cell Analysis
         if (selectedSection == BatteryAnalyticsSectionFilter.ALL || selectedSection == BatteryAnalyticsSectionFilter.CELLS) {
-            IndividualCellAnalyticsCard(cells = analytics.cells, p = p)
+            val cellSummary = analytics.cells.cellDiffMv?.let {
+                "Spread ${String.format(Locale.US, "%.0f mV", it)} · ${analytics.cells.validCellCount} cells"
+            } ?: "Waiting for cell telemetry"
+            CollapsibleSectionCard(
+                sectionKey = AppSectionKeys.ANALYTICS_CELL_ANALYSIS,
+                title = "D. Individual Cell Analysis",
+                summary = cellSummary,
+                badgeText = analytics.cells.cellDiffMv?.let { "${it.roundToInt()} mV" },
+                badgeColor = if ((analytics.cells.cellDiffMv ?: 0.0) >= 80.0) p.warning else p.positive,
+                icon = Icons.Rounded.GridView,
+                iconTint = p.accent
+            ) {
+                IndividualCellAnalyticsCard(cells = analytics.cells, p = p)
+            }
         }
 
         // E. SOC & Capacity Intelligence
         if (selectedSection == BatteryAnalyticsSectionFilter.ALL || selectedSection == BatteryAnalyticsSectionFilter.SOC_CAPACITY) {
-            SocCapacityIntelligenceCard(report = analytics.socCapacity, p = p)
+            UpgradedSocCapacitySection(intel = intelligence.socCapacity, p = p)
         }
 
         // F. Runtime Estimation
         if (selectedSection == BatteryAnalyticsSectionFilter.ALL || selectedSection == BatteryAnalyticsSectionFilter.RUNTIME) {
-            RuntimeEstimationCard(runtime = analytics.runtime, p = p)
+            val rtSummary = analytics.runtime.runtimeAtRecentAvgLoadHours?.let {
+                "Est. ${BatteryAnalyticsEngine.formatRuntimeHours(it)} (avg load)"
+            } ?: analytics.runtime.runtimeAtCurrentLoadHours?.let {
+                "Est. ${BatteryAnalyticsEngine.formatRuntimeHours(it)} (live load)"
+            } ?: "No active discharge estimate"
+            CollapsibleSectionCard(
+                sectionKey = AppSectionKeys.ANALYTICS_RUNTIME_TREND,
+                title = "F. Runtime Estimation Trend",
+                summary = rtSummary,
+                badgeText = if (analytics.runtime.hasValidEstimate) "EST" else "WAIT",
+                badgeColor = if (analytics.runtime.hasValidEstimate) p.accent2 else p.textMuted,
+                icon = Icons.Rounded.Schedule,
+                iconTint = p.accent2
+            ) {
+                RuntimeEstimationCard(runtime = analytics.runtime, p = p)
+            }
         }
 
         // G. Telemetry Quality
         if (selectedSection == BatteryAnalyticsSectionFilter.ALL || selectedSection == BatteryAnalyticsSectionFilter.QUALITY) {
-            TelemetryQualityCard(quality = analytics.quality, p = p)
+            val qSummary = "${analytics.quality.deduplicatedSampleCount} unique · ${analytics.quality.communicationGapCount} gap(s)"
+            CollapsibleSectionCard(
+                sectionKey = AppSectionKeys.ANALYTICS_QUALITY,
+                title = "G. Telemetry Quality",
+                summary = qSummary,
+                badgeText = analytics.quality.freshnessLabel,
+                badgeColor = p.accent,
+                icon = Icons.Rounded.Shield,
+                iconTint = p.accent
+            ) {
+                TelemetryQualityCard(quality = analytics.quality, p = p)
+            }
         }
 
         // H. Historical Session Analysis
         if (selectedSection == BatteryAnalyticsSectionFilter.ALL || selectedSection == BatteryAnalyticsSectionFilter.SESSIONS) {
-            HistoricalSessionsCard(sessions = analytics.sessions, p = p)
+            CollapsibleSectionCard(
+                sectionKey = AppSectionKeys.ANALYTICS_SESSIONS,
+                title = "H. Historical Session Analysis",
+                summary = "${analytics.sessions.size} session(s) detected",
+                badgeText = "${analytics.sessions.size}",
+                badgeColor = p.accent2,
+                icon = Icons.Rounded.History,
+                iconTint = p.accent2
+            ) {
+                HistoricalSessionsCard(sessions = analytics.sessions, p = p)
+            }
         }
 
         // If ALL selected and no alerts, show clean bottom healthy alerts summary card
         if (selectedSection == BatteryAnalyticsSectionFilter.ALL && analytics.alerts.isEmpty()) {
-            AnalyticsAlertsCard(alerts = analytics.alerts, p = p)
+            CollapsibleSectionCard(
+                sectionKey = AppSectionKeys.ANALYTICS_ALERTS,
+                title = "Analytics Alerts",
+                summary = "No active alerts",
+                badgeText = "OK",
+                badgeColor = p.positive,
+                icon = Icons.Rounded.CheckCircle,
+                iconTint = p.positive
+            ) {
+                AnalyticsAlertsCard(alerts = analytics.alerts, p = p)
+            }
         }
     }
 }

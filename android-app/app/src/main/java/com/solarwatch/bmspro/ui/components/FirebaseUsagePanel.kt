@@ -88,21 +88,13 @@ fun FirebaseUsagePanel(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         // Header + sub-tab switcher
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(16.dp))
-                .background(palette.surface)
-                .border(1.dp, palette.border, RoundedCornerShape(16.dp))
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+        CollapsibleSectionCard(
+            sectionKey = AppSectionKeys.USAGE_HEADER,
+            title = "Firebase Usage & Optimization",
+            summary = if (showOptimization) "Mode: Optimization" else "Mode: Usage Dashboard",
+            badgeText = if (opt.autoUsageMonitoring) "ACTIVE" else "PAUSED",
+            badgeColor = if (opt.autoUsageMonitoring) palette.positive else palette.warning
         ) {
-            Text(
-                text = "Firebase Usage & Optimization",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold,
-                color = palette.textPrimary
-            )
             Text(
                 text = "Local app-level counters generate zero Firebase traffic. Official billed usage requires an authenticated backend (never embedded in APK).",
                 style = MaterialTheme.typography.bodySmall,
@@ -129,28 +121,13 @@ fun FirebaseUsagePanel(
 
         if (!showOptimization) {
             // Official vs Unavailable Notice Card
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(palette.surface)
-                    .border(1.dp, palette.border, RoundedCornerShape(16.dp))
-                    .padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+            CollapsibleSectionCard(
+                sectionKey = AppSectionKeys.USAGE_OFFICIAL_NOTICE,
+                title = "Official Billed Usage",
+                summary = "Requires backend Cloud Monitoring API",
+                badgeText = "UNAVAILABLE",
+                badgeColor = Color(0xFF94A3B8)
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "Official Billed Usage",
-                        fontWeight = FontWeight.SemiBold,
-                        color = palette.textPrimary,
-                        fontSize = 13.sp
-                    )
-                    SourceBadgePill(text = "UNAVAILABLE", color = Color(0xFF94A3B8))
-                }
                 Text(
                     text = "Official Firestore/RTDB billing, storage, connections, load, and Hosting bandwidth require a backend with Cloud Monitoring access. Displayed as Unavailable rather than 0.",
                     fontSize = 11.sp,
@@ -159,32 +136,24 @@ fun FirebaseUsagePanel(
             }
 
             // Firestore Reference Cap (edition-aware, never assumes 40k free writes)
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(palette.surface)
-                    .border(1.dp, palette.border, RoundedCornerShape(16.dp))
-                    .padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+            val hasQuotaWarn = listOf(readWarn.severity, writeWarn.severity, delWarn.severity).any {
+                it == QuotaSeverity.WARNING || it == QuotaSeverity.HIGH || it == QuotaSeverity.CRITICAL
+            }
+            CollapsibleSectionCard(
+                sectionKey = AppSectionKeys.USAGE_FIRESTORE_CAP,
+                title = "Firestore Reference Cap",
+                summary = "Reads ${readWarn.used} · Writes ${writeWarn.used}",
+                badgeText = if (profile == FirestoreQuotaProfile.UNVERIFIED) "UNAVAILABLE" else "EST · APP",
+                badgeColor = if (hasQuotaWarn) palette.warning else if (profile == FirestoreQuotaProfile.UNVERIFIED) Color(0xFF94A3B8) else palette.accent,
+                persistentAlertContent = if (hasQuotaWarn) {
+                    {
+                        PersistentSectionAlert(
+                            text = "Firestore local usage counter crossed a warning threshold (R:${readWarn.used} / W:${writeWarn.used}).",
+                            accentColor = palette.warning
+                        )
+                    }
+                } else null
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "Firestore Reference Cap",
-                        fontWeight = FontWeight.SemiBold,
-                        color = palette.textPrimary,
-                        fontSize = 13.sp
-                    )
-                    SourceBadgePill(
-                        text = if (profile == FirestoreQuotaProfile.UNVERIFIED) "UNAVAILABLE" else "ESTIMATED · APP",
-                        color = if (profile == FirestoreQuotaProfile.UNVERIFIED) Color(0xFF94A3B8) else palette.accent
-                    )
-                }
-
                 if (!opt.autoUsageMonitoring) {
                     Text(
                         text = "Unavailable (Monitoring paused)",
@@ -214,21 +183,13 @@ fun FirebaseUsagePanel(
             }
 
             // RTDB Breakdown (Callbacks vs App Requests vs Payload Bytes vs Official)
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(palette.surface)
-                    .border(1.dp, palette.border, RoundedCornerShape(16.dp))
-                    .padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+            CollapsibleSectionCard(
+                sectionKey = AppSectionKeys.USAGE_RTDB_BREAKDOWN,
+                title = "RTDB Breakdown, Auth & Queue",
+                summary = "CB ${snap.rtdbCallbacks} · Queue ${queueStats.pendingCount} pending",
+                badgeText = "LOCAL",
+                badgeColor = palette.accent2
             ) {
-                Text(
-                    text = "RTDB Breakdown, Auth & Queue",
-                    fontWeight = FontWeight.SemiBold,
-                    color = palette.textPrimary,
-                    fontSize = 13.sp
-                )
                 MetricRow(
                     "Listener Callbacks",
                     if (opt.autoUsageMonitoring) "${snap.rtdbCallbacks} deliveries" else "Unavailable"
@@ -263,26 +224,18 @@ fun FirebaseUsagePanel(
             }
 
             // Historical Usage Graph (24H / 7D / 30D, local TZ calendar days)
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(palette.surface)
-                    .border(1.dp, palette.border, RoundedCornerShape(16.dp))
-                    .padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+            CollapsibleSectionCard(
+                sectionKey = AppSectionKeys.USAGE_HISTORICAL_GRAPH,
+                title = "Historical Usage (${rangeSummary.timeZoneId})",
+                summary = "${rangeSummary.buckets.size} bucket(s) · ${selectedRange.label}",
+                badgeText = selectedRange.label,
+                badgeColor = palette.accent
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.End,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = "Historical Usage (${rangeSummary.timeZoneId})",
-                        fontWeight = FontWeight.SemiBold,
-                        color = palette.textPrimary,
-                        fontSize = 12.sp
-                    )
                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         UsageRange.values().forEach { r ->
                             Box(
@@ -345,21 +298,13 @@ fun FirebaseUsagePanel(
             }
         } else {
             // Optimization Settings Controls
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(palette.surface)
-                    .border(1.dp, palette.border, RoundedCornerShape(16.dp))
-                    .padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+            CollapsibleSectionCard(
+                sectionKey = AppSectionKeys.USAGE_OPTIMIZATION,
+                title = "Optimization Controls",
+                summary = "Profile: ${opt.referenceQuotaProfile.label}",
+                badgeText = "CONFIG",
+                badgeColor = palette.accent
             ) {
-                Text(
-                    text = "Optimization Controls",
-                    fontWeight = FontWeight.SemiBold,
-                    color = palette.textPrimary,
-                    fontSize = 13.sp
-                )
                 Text(
                     text = "Never slows BLE acquisition, never disconnects Bluetooth, never clears Room queues, and never interrupts the 60% low-battery alarm.",
                     fontSize = 11.sp,
