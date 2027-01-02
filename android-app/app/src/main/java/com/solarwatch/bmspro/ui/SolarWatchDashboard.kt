@@ -40,6 +40,7 @@ import androidx.compose.material.icons.rounded.NotificationsOff
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Router
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.SystemUpdate
@@ -126,9 +127,13 @@ import com.solarwatch.bmspro.ui.components.CollapsibleSectionCard
 import com.solarwatch.bmspro.ui.components.ConfigCommandCenterSection
 import com.solarwatch.bmspro.ui.components.DataHealthLevel
 import com.solarwatch.bmspro.ui.components.EnergyAnalyticsSuite
+import com.solarwatch.bmspro.ui.components.EstimatedBatteryRuntimeEvaluator
+import com.solarwatch.bmspro.ui.components.EstimatedBatteryRuntimeState
+import com.solarwatch.bmspro.ui.components.EstimatedRuntimeStatus
 import com.solarwatch.bmspro.ui.components.FirebaseUsagePanel
 import com.solarwatch.bmspro.ui.components.LiveDataHealthCard
 import com.solarwatch.bmspro.ui.components.LiveDataHealthEvaluator
+import com.solarwatch.bmspro.ui.components.DEFAULT_ENERGY_FLOW_DEADBAND_A
 import com.solarwatch.bmspro.ui.components.LiveEnergyFlowHeroCard
 import com.solarwatch.bmspro.ui.components.LocalSectionCollapseController
 import com.solarwatch.bmspro.ui.components.PersistentSectionAlert
@@ -979,8 +984,8 @@ private fun DashboardTabContent(
     val telemetry = snap.latestTelemetry
     val socInt = telemetry?.socPercent?.roundToInt()?.coerceIn(0, 100)
     val currentA = telemetry?.packCurrentA
-    val isCharging = (currentA ?: 0.0) > 0.15
-    val isDischarging = (currentA ?: 0.0) < -0.15
+    val isCharging = (currentA ?: 0.0) > DEFAULT_ENERGY_FLOW_DEADBAND_A
+    val isDischarging = (currentA ?: 0.0) < -DEFAULT_ENERGY_FLOW_DEADBAND_A
     val hasFault = (telemetry?.alarmCount ?: 0) > 0
     val cycleDisplay = snap.cycleDisplay(serverNowMs)
 
@@ -1026,7 +1031,9 @@ private fun DashboardTabContent(
             freshness = fresh,
             rtdbConnected = snap.rtdbConnected,
             cycleDisplay = cycleDisplay,
-            serverNowMs = serverNowMs
+            serverNowMs = serverNowMs,
+            historySamples = snap.historySamples,
+            currentDeadbandA = DEFAULT_ENERGY_FLOW_DEADBAND_A
         )
     }
 
@@ -1064,6 +1071,59 @@ private fun DashboardTabContent(
         contentPadding = 10.dp
     ) {
         BatteryCycleCountCard(cycleDisplay = cycleDisplay)
+    }
+
+    // 3. Estimated Battery Runtime (directly beneath Battery Cycle Count)
+    val selectedDeviceMeta = snap.discoveredDevices.firstOrNull { it.deviceId == snap.selectedDeviceId }
+    val runtimeState = remember(
+        telemetry,
+        gw.isOnline,
+        fresh.state,
+        snap.activeConfig,
+        selectedDeviceMeta,
+        snap.historySamples,
+        serverNowMs / 5000L
+    ) {
+        EstimatedBatteryRuntimeEvaluator.evaluate(
+            telemetry = telemetry,
+            gatewayOnline = gw.isOnline,
+            freshnessState = fresh.state,
+            activeConfig = snap.activeConfig,
+            selectedDevice = selectedDeviceMeta,
+            historySamples = snap.historySamples,
+            nowMs = serverNowMs,
+            deadbandA = DEFAULT_ENERGY_FLOW_DEADBAND_A
+        )
+    }
+    val runtimeAccent = when (runtimeState.status) {
+        EstimatedRuntimeStatus.DISCHARGING_ESTIMATE -> p.accent
+        EstimatedRuntimeStatus.DISCHARGING_UNAVAILABLE -> p.warning
+        EstimatedRuntimeStatus.CHARGING -> p.positive
+        EstimatedRuntimeStatus.IDLE -> p.textMuted
+        EstimatedRuntimeStatus.STALE -> p.warning
+        EstimatedRuntimeStatus.OFFLINE -> p.danger
+        EstimatedRuntimeStatus.WAITING -> p.textMuted
+    }
+    val runtimeSummary = when {
+        runtimeState.hasEstimate -> "${runtimeState.primaryText} (Est.) · ${runtimeState.detailLine ?: "JK BMS"}"
+        else -> runtimeState.primaryText
+    }
+    CollapsibleSectionCard(
+        sectionKey = AppSectionKeys.OVERVIEW_ESTIMATED_RUNTIME,
+        title = "Estimated Battery Runtime",
+        summary = runtimeSummary,
+        badgeText = runtimeState.status.badgeText,
+        badgeColor = runtimeAccent,
+        icon = Icons.Rounded.Schedule,
+        iconTint = runtimeAccent,
+        borderColor = when (runtimeState.status) {
+            EstimatedRuntimeStatus.OFFLINE -> p.danger.copy(alpha = 0.5f)
+            EstimatedRuntimeStatus.STALE -> p.warning.copy(alpha = 0.5f)
+            else -> p.border
+        },
+        contentPadding = 10.dp
+    ) {
+        EstimatedBatteryRuntimeCard(runtimeState = runtimeState)
     }
 
     // 5. Compact Audible SOC Alarm Strip
@@ -2654,6 +2714,139 @@ private fun BatteryCycleCountCard(
                 color = p.textMuted,
                 fontFamily = FontFamily.Monospace,
                 fontSize = 8.sp,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+@Composable
+private fun EstimatedBatteryRuntimeCard(
+    runtimeState: EstimatedBatteryRuntimeState,
+    modifier: Modifier = Modifier
+) {
+    val p = LocalGigaPowerPalette.current
+    val accent = when (runtimeState.status) {
+        EstimatedRuntimeStatus.DISCHARGING_ESTIMATE -> p.accent
+        EstimatedRuntimeStatus.DISCHARGING_UNAVAILABLE -> p.warning
+        EstimatedRuntimeStatus.CHARGING -> p.positive
+        EstimatedRuntimeStatus.IDLE -> p.textMuted
+        EstimatedRuntimeStatus.STALE -> p.warning
+        EstimatedRuntimeStatus.OFFLINE -> p.danger
+        EstimatedRuntimeStatus.WAITING -> p.textMuted
+    }
+    val hasEstimate = runtimeState.hasEstimate
+    val cardGradient = Brush.horizontalGradient(
+        colors = if (p.isDark) {
+            listOf(
+                Color(
+                    red = (p.inset.red + accent.red * 0.08f).coerceAtMost(1f),
+                    green = (p.inset.green + accent.green * 0.08f).coerceAtMost(1f),
+                    blue = (p.inset.blue + accent.blue * 0.10f).coerceAtMost(1f),
+                    alpha = 1f
+                ),
+                p.inset
+            )
+        } else {
+            listOf(
+                p.surface,
+                p.inset
+            )
+        }
+    )
+
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(cardGradient)
+            .border(1.dp, accent.copy(alpha = if (hasEstimate) 0.42f else 0.24f), RoundedCornerShape(14.dp))
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(44.dp)
+                .clip(CircleShape)
+                .background(accent.copy(alpha = if (p.isDark) 0.16f else 0.11f))
+                .border(1.5.dp, accent.copy(alpha = 0.45f), CircleShape),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Schedule,
+                contentDescription = "Estimated Battery Runtime",
+                tint = accent,
+                modifier = Modifier.size(22.dp)
+            )
+        }
+
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                text = "EST. REMAINING RUNTIME",
+                color = p.textMuted,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold,
+                fontSize = 9.sp,
+                letterSpacing = 0.8.sp,
+                maxLines = 1
+            )
+            Text(
+                text = runtimeState.primaryText,
+                color = if (hasEstimate) p.textPrimary else accent,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.ExtraBold,
+                fontSize = if (hasEstimate) 22.sp else 13.5.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = runtimeState.secondaryText,
+                color = p.textMuted,
+                fontSize = 9.8.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (!runtimeState.detailLine.isNullOrBlank()) {
+                Text(
+                    text = runtimeState.detailLine,
+                    color = p.textMuted,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 8.8.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        Column(
+            horizontalAlignment = Alignment.End,
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(accent.copy(alpha = if (p.isDark) 0.16f else 0.11f))
+                    .border(1.dp, accent.copy(alpha = 0.42f), RoundedCornerShape(6.dp))
+                    .padding(horizontal = 7.dp, vertical = 3.dp)
+            ) {
+                Text(
+                    text = runtimeState.status.badgeText,
+                    color = accent,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 8.5.sp,
+                    maxLines = 1
+                )
+            }
+            Text(
+                text = "Not guaranteed",
+                color = p.textMuted,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 7.5.sp,
                 maxLines = 1
             )
         }

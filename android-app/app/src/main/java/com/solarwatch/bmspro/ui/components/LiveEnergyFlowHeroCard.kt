@@ -26,17 +26,18 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Power
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.ShowChart
@@ -61,9 +62,9 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
-import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -81,27 +82,183 @@ import com.solarwatch.bmspro.sync.RemoteGatewayHealth
 import com.solarwatch.bmspro.sync.RemoteTelemetryFrame
 import com.solarwatch.bmspro.ui.BatteryCycleDisplayState
 import com.solarwatch.bmspro.ui.TelemetryFreshnessState
+import com.solarwatch.bmspro.ui.theme.GigaPowerPalette
 import com.solarwatch.bmspro.ui.theme.GigaPowerThemeId
 import com.solarwatch.bmspro.ui.theme.LocalGigaPowerPalette
+import com.solarwatch.bmspro.ui.theme.TelemetryHistorySample
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.hypot
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
+const val DEFAULT_ENERGY_FLOW_DEADBAND_A = EnergyAnalyticsEvaluator.CURRENT_ACTIVE_DEADBAND_A
+
 /**
- * Hero Live Energy Flow card for the main GIGAPOWERBMS Dashboard Overview.
+ * Operating mode resolved strictly from genuine JK BMS telemetry, gateway health,
+ * and freshness state with a configurable current deadband.
+ */
+enum class LiveFlowOperatingMode(
+    val shortBadge: String,
+    val statusWord: String
+) {
+    CHARGING("CHG", "LIVE"),
+    DISCHARGING("DSG", "LIVE"),
+    IDLE("IDLE", "LIVE"),
+    STALE("STALE", "STALE"),
+    OFFLINE("OFF", "OFFLINE"),
+    WAITING("--", "WAIT")
+}
+
+/**
+ * Pure-JVM evaluator and formatter for [LiveEnergyFlowHeroCard].
+ * Zero Android/Compose dependencies so every branch is directly unit-testable.
+ */
+object LiveEnergyFlowEvaluator {
+
+    fun resolveOperatingMode(
+        telemetry: RemoteTelemetryFrame?,
+        gatewayOnline: Boolean,
+        freshnessState: TelemetryFreshnessState,
+        deadbandA: Double = DEFAULT_ENERGY_FLOW_DEADBAND_A
+    ): LiveFlowOperatingMode {
+        val safeDeadband = if (deadbandA.isFinite() && deadbandA >= 0.0) {
+            deadbandA
+        } else {
+            DEFAULT_ENERGY_FLOW_DEADBAND_A
+        }
+        val isOffline = !gatewayOnline || freshnessState == TelemetryFreshnessState.DISCONNECTED
+        if (isOffline) return LiveFlowOperatingMode.OFFLINE
+        if (telemetry == null || freshnessState == TelemetryFreshnessState.WAITING) {
+            return LiveFlowOperatingMode.WAITING
+        }
+        if (freshnessState == TelemetryFreshnessState.STALE) return LiveFlowOperatingMode.STALE
+        val current = telemetry.packCurrentA
+        if (!current.isFinite()) return LiveFlowOperatingMode.WAITING
+        return when {
+            current > safeDeadband -> LiveFlowOperatingMode.CHARGING
+            current < -safeDeadband -> LiveFlowOperatingMode.DISCHARGING
+            else -> LiveFlowOperatingMode.IDLE
+        }
+    }
+
+    /**
+     * Resolves genuine pack power in watts from [RemoteTelemetryFrame.packPowerW],
+     * falling back to `packVoltageV * packCurrentA` only when both are finite.
+     */
+    fun resolveEffectivePowerW(telemetry: RemoteTelemetryFrame?): Double? {
+        if (telemetry == null) return null
+        if (telemetry.packPowerW.isFinite()) return telemetry.packPowerW
+        val v = telemetry.packVoltageV
+        val i = telemetry.packCurrentA
+        if (v.isFinite() && i.isFinite()) {
+            val product = v * i
+            if (product.isFinite()) return product
+        }
+        return null
+    }
+
+    fun formatVoltage(voltageV: Double?): String {
+        if (voltageV == null || !voltageV.isFinite()) return "--"
+        return String.format(Locale.US, "%.2f V", voltageV)
+    }
+
+    fun formatCurrent(
+        currentA: Double?,
+        includePositiveSign: Boolean = true,
+        compactIdleZero: Boolean = false
+    ): String {
+        if (currentA == null || !currentA.isFinite()) return "--"
+        val magnitude = abs(currentA)
+        if (compactIdleZero && magnitude < 0.005) return "0.00 A"
+        val sign = when {
+            currentA > 0.0 && includePositiveSign -> "+"
+            currentA < 0.0 -> "-"
+            else -> ""
+        }
+        return if (magnitude in 0.001..0.0999) {
+            val ma = (magnitude * 1000.0).roundToInt()
+            "$sign$ma mA"
+        } else {
+            val formatted = String.format(Locale.US, "%.2f", magnitude)
+            "$sign$formatted A"
+        }
+    }
+
+    fun formatPower(
+        powerW: Double?,
+        includeSign: Boolean = false,
+        useAbsolute: Boolean = true
+    ): String {
+        if (powerW == null || !powerW.isFinite()) return "--"
+        val raw = if (useAbsolute) abs(powerW) else powerW
+        val magnitude = abs(raw)
+        val sign = when {
+            includeSign && powerW > 0.5 -> "+"
+            includeSign && powerW < -0.5 -> "-"
+            !useAbsolute && raw < -0.5 -> "-"
+            else -> ""
+        }
+        return if (magnitude >= 1000.0) {
+            val formatted = String.format(Locale.US, "%.2f", magnitude / 1000.0)
+            "$sign$formatted kW"
+        } else {
+            val rounded = magnitude.roundToInt()
+            "$sign$rounded W"
+        }
+    }
+
+    /**
+     * Extracts up to [maxPoints] genuine finite values ordered chronologically.
+     * Returns an empty list when fewer than 2 real points exist so sparklines never fabricate data.
+     */
+    fun extractGenuineSparklineSeries(
+        samples: List<TelemetryHistorySample>,
+        maxPoints: Int = 36,
+        selector: (TelemetryHistorySample) -> Double
+    ): List<Double> {
+        if (samples.size < 2 || maxPoints < 2) return emptyList()
+        val finitePoints = ArrayList<Pair<Long, Double>>(minOf(samples.size, maxPoints * 2))
+        for (i in samples.indices) {
+            val s = samples[i]
+            if (s.timestampMs <= 0L) continue
+            val value = selector(s)
+            if (value.isFinite()) {
+                finitePoints.add(s.timestampMs to value)
+            }
+        }
+        if (finitePoints.size < 2) return emptyList()
+        finitePoints.sortBy { it.first }
+        val startIdx = (finitePoints.size - maxPoints).coerceAtLeast(0)
+        val result = ArrayList<Double>(finitePoints.size - startIdx)
+        for (i in startIdx until finitePoints.size) {
+            result.add(finitePoints[i].second)
+        }
+        return if (result.size >= 2) result else emptyList()
+    }
+}
+
+/**
+ * Dynamic, theme-aware Live Energy Flow visualization for GIGAPOWERBMS.
  *
- * Visual design: Grid Tower (Charge MOS) -> Lithium Battery (SOC) -> Home Load (Load MOS)
- * on a premium soft blue-and-white energy surface with V / A / W cards below.
+ * Physical central battery enclosure reproduces the GigaPower white front casing,
+ * black right-side enclosure, blue digital LCD, vertical lower ventilation slots,
+ * metallic top handles, red/black side terminals, and prominent GigaPower branding
+ * using lightweight Compose Canvas vector geometry.
  *
- * Strictly driven by genuine JK BMS telemetry via [RemoteTelemetryFrame]:
- * - The Grid Tower and Home illustrations represent the JK BMS charge and discharge paths only.
- *   No solar, grid voltage, inverter output, or household load sensors are fabricated.
- * - Directional arrow and internal battery animations run ONLY while live telemetry confirms
- *   active charging or discharging; idle, stale, and offline states stop all flow motion.
+ * Hardware integrity:
+ * - Driven strictly by genuine JK BMS telemetry via [RemoteTelemetryFrame] and optional
+ *   genuine [historySamples].
+ * - Left (Grid/Solar) and Right (Home Load) cards represent the JK BMS charge and discharge
+ *   paths ONLY — no solar generation, grid wattage, or inverter load sensors are fabricated.
+ * - Directional dual-wire flow animations run ONLY while telemetry is live and active
+ *   (|packCurrentA| > [currentDeadbandA]); idle, stale, offline, waiting, and collapsed
+ *   states run zero continuous animation loops.
  */
 @Suppress("UNUSED_PARAMETER")
 @Composable
@@ -112,126 +269,104 @@ fun LiveEnergyFlowHeroCard(
     rtdbConnected: Boolean,
     cycleDisplay: BatteryCycleDisplayState,
     serverNowMs: Long,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    historySamples: List<TelemetryHistorySample> = emptyList(),
+    currentDeadbandA: Double = DEFAULT_ENERGY_FLOW_DEADBAND_A
 ) {
     val p = LocalGigaPowerPalette.current
     val isDark = p.isDark
 
-    val cardBg = p.surface
-    val outerBorder = p.border
-    val titleColor = p.textPrimary
-    val subtitleColor = p.textMuted
-    val mutedColor = p.textMuted
+    val safeDeadband = remember(currentDeadbandA) {
+        if (currentDeadbandA.isFinite() && currentDeadbandA >= 0.0) {
+            currentDeadbandA
+        } else {
+            DEFAULT_ENERGY_FLOW_DEADBAND_A
+        }
+    }
 
-    val emeraldDeep = if (isDark) p.positive else Color(0xFF047857)
-    val emeraldBright = if (isDark) Color(0xFF34D399) else Color(0xFF22C55E)
-    val cyan = if (isDark) Color(0xFF38BDF8) else Color(0xFF0EA5E9)
-    val cyanDeep = if (isDark) Color(0xFF38BDF8) else Color(0xFF0369A1)
-    val tealValue = if (isDark) p.accent else Color(0xFF0E7490)
-    val amber = p.warning
-    val danger = p.danger
-
-    val flowState = EnergyAnalyticsEvaluator.resolveFlowState(
+    val operatingMode = LiveEnergyFlowEvaluator.resolveOperatingMode(
         telemetry = telemetry,
         gatewayOnline = gatewayHealth.isOnline,
-        freshnessState = freshness.state
+        freshnessState = freshness.state,
+        deadbandA = safeDeadband
     )
-    val isCharging = flowState == EnergyFlowState.CHARGING
-    val isDischarging = flowState == EnergyFlowState.DISCHARGING
-    val isOffline = !gatewayHealth.isOnline || freshness.state == TelemetryFreshnessState.DISCONNECTED
-    val isStale = !isOffline && freshness.state == TelemetryFreshnessState.STALE
-    val isLive = freshness.state == TelemetryFreshnessState.LIVE_DATA && gatewayHealth.isOnline
+    val isCharging = operatingMode == LiveFlowOperatingMode.CHARGING
+    val isDischarging = operatingMode == LiveFlowOperatingMode.DISCHARGING
+    val isIdle = operatingMode == LiveFlowOperatingMode.IDLE
+    val isStale = operatingMode == LiveFlowOperatingMode.STALE
+    val isOffline = operatingMode == LiveFlowOperatingMode.OFFLINE
+    val isWaiting = operatingMode == LiveFlowOperatingMode.WAITING
+    val isLive = isCharging || isDischarging || isIdle
     val hasFault = (telemetry?.alarmCount ?: 0) > 0
-    val socInt = telemetry?.socPercent?.roundToInt()?.coerceIn(0, 100)
 
-    val liveBadgeColor = when {
-        isLive -> if (isDark) p.positive else Color(0xFF15803D)
-        isStale -> amber
-        freshness.state == TelemetryFreshnessState.WAITING -> cyanDeep
-        else -> mutedColor
-    }
-    val liveBadgeBg = if (isDark) {
-        liveBadgeColor.copy(alpha = 0.16f)
-    } else {
-        when {
-            isLive -> Color(0xFFD8F7E6)
-            isStale -> Color(0xFFFEF3C7)
-            freshness.state == TelemetryFreshnessState.WAITING -> Color(0xFFE0F2FE)
-            else -> Color(0xFFF1F5F9)
-        }
-    }
-    val liveBadgeBorder = if (isDark) {
-        liveBadgeColor.copy(alpha = 0.48f)
-    } else {
-        when {
-            isLive -> Color(0xFF6EE7B7)
-            isStale -> Color(0xFFFCD34D)
-            freshness.state == TelemetryFreshnessState.WAITING -> Color(0xFF7DD3FC)
-            else -> Color(0xFFCBD5E1)
-        }
-    }
-    val liveBadgeText = when {
-        isLive -> "LIVE"
-        isStale -> "STALE"
-        freshness.state == TelemetryFreshnessState.WAITING -> "WAIT"
-        else -> "OFFLINE"
-    }
+    // Theme-derived semantic tones (distinct charge vs discharge across all 4 themes).
+    val chargeColor = p.positive
+    val dischargeColor = resolveDischargeAccent(p)
+    val voltageColor = if (p.id == GigaPowerThemeId.CYBER_PURPLE) p.accent2 else p.accent
+    val warningColor = p.warning
+    val dangerColor = p.danger
+    val mutedColor = p.textMuted
 
     val stateAccent by animateColorAsState(
         targetValue = when {
-            hasFault -> danger
+            hasFault -> dangerColor
             isOffline -> mutedColor
-            isStale -> amber
-            isCharging -> emeraldDeep
-            isDischarging -> cyanDeep
-            else -> tealValue
+            isStale -> warningColor
+            isCharging -> chargeColor
+            isDischarging -> dischargeColor
+            isIdle -> p.accent
+            else -> mutedColor
         },
-        animationSpec = tween(260, easing = FastOutSlowInEasing),
-        label = "liveFlowStateAccent"
+        animationSpec = tween(durationMillis = 280, easing = FastOutSlowInEasing),
+        label = "gigaFlowStateAccent"
     )
 
-    val statusPillBg = if (isDark) {
-        stateAccent.copy(alpha = 0.16f)
-    } else {
-        when {
-            hasFault -> Color(0xFFFEE2E2)
-            isOffline -> Color(0xFFF1F5F9)
-            isStale -> Color(0xFFFEF3C7)
-            isCharging -> Color(0xFFDCFCE7)
-            else -> Color(0xFFE0F2FE)
-        }
-    }
-    val statusPillBorder = if (isDark) {
-        stateAccent.copy(alpha = 0.48f)
-    } else {
-        when {
-            hasFault -> Color(0xFFFCA5A5)
-            isOffline -> Color(0xFFCBD5E1)
-            isStale -> Color(0xFFFCD34D)
-            isCharging -> Color(0xFF6EE7B7)
-            else -> Color(0xFF7DD3FC)
-        }
-    }
-    val statusPillText = when {
-        hasFault -> "${telemetry?.alarmCount} FAULT"
-        isCharging -> "CHG"
-        isDischarging -> "DSG"
-        socInt != null -> "IDLE"
-        else -> "--"
+    val liveBadgeColor = when {
+        hasFault -> dangerColor
+        isLive -> chargeColor
+        isStale -> warningColor
+        isWaiting -> dischargeColor
+        else -> mutedColor
     }
 
-    // Run continuous directional animations ONLY on live active charging or discharging.
-    val animateFlow = isLive && (isCharging || isDischarging)
-    val flowPhase = if (animateFlow) {
-        val inf = rememberInfiniteTransition(label = "live_energy_flow_phase")
-        inf.animateFloat(
+    val socInt = telemetry?.socPercent
+        ?.takeIf { it.isFinite() }
+        ?.roundToInt()
+        ?.coerceIn(0, 100)
+    val effectivePowerW = LiveEnergyFlowEvaluator.resolveEffectivePowerW(telemetry)
+    val currentA = telemetry?.packCurrentA?.takeIf { it.isFinite() }
+    val voltageV = telemetry?.packVoltageV?.takeIf { it.isFinite() }
+
+    // Genuine sparkline series extracted strictly from recorded TelemetryHistorySample values.
+    val voltageSeries = remember(historySamples) {
+        LiveEnergyFlowEvaluator.extractGenuineSparklineSeries(historySamples) { it.packVoltageV }
+    }
+    val currentSeries = remember(historySamples) {
+        LiveEnergyFlowEvaluator.extractGenuineSparklineSeries(historySamples) { it.packCurrentA }
+    }
+    val powerSeries = remember(historySamples) {
+        LiveEnergyFlowEvaluator.extractGenuineSparklineSeries(historySamples) { s ->
+            if (s.packPowerW.isFinite()) abs(s.packPowerW)
+            else if (s.packVoltageV.isFinite() && s.packCurrentA.isFinite()) {
+                abs(s.packVoltageV * s.packCurrentA)
+            } else {
+                Double.NaN
+            }
+        }
+    }
+
+    // Single lightweight infinite transition ONLY while actively charging or discharging live.
+    val isFlowAnimating = isLive && (isCharging || isDischarging)
+    val flowPhase = if (isFlowAnimating) {
+        val transition = rememberInfiniteTransition(label = "giga_energy_flow_transition")
+        transition.animateFloat(
             initialValue = 0f,
             targetValue = 1f,
             animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 1550, easing = LinearEasing),
+                animation = tween(durationMillis = 1650, easing = LinearEasing),
                 repeatMode = RepeatMode.Restart
             ),
-            label = "flow_arrow_phase"
+            label = "giga_energy_flow_phase"
         )
     } else {
         remember { mutableFloatStateOf(0f) }
@@ -249,146 +384,57 @@ fun LiveEnergyFlowHeroCard(
         } ?: "No timestamp"
     }
 
-    val cardBorderColor = when {
-        hasFault -> danger.copy(alpha = 0.55f)
-        isStale -> amber.copy(alpha = 0.5f)
-        else -> outerBorder
+    val outerBgTop = if (isDark) p.surface else p.surface
+    val outerBgBottom = if (isDark) p.inset else p.canvas
+    val cardBorder = when {
+        hasFault -> dangerColor.copy(alpha = 0.65f)
+        isStale -> warningColor.copy(alpha = 0.55f)
+        isFlowAnimating -> stateAccent.copy(alpha = if (isDark) 0.42f else 0.36f)
+        else -> p.border
     }
 
     Card(
-        shape = RoundedCornerShape(26.dp),
-        colors = CardDefaults.cardColors(containerColor = cardBg),
-        border = BorderStroke(1.2.dp, cardBorderColor),
+        shape = RoundedCornerShape(24.dp),
+        colors = CardDefaults.cardColors(containerColor = p.surface),
+        border = BorderStroke(1.2.dp, cardBorder),
         elevation = CardDefaults.cardElevation(defaultElevation = if (isDark) 1.dp else 3.dp),
         modifier = modifier.fillMaxWidth()
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(cardBg)
-                .padding(horizontal = 16.dp, vertical = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+                .background(Brush.verticalGradient(listOf(outerBgTop, outerBgBottom)))
+                .padding(horizontal = 12.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // 1. Header Row: LIVE dot badge + Title/Timestamp + Cloud sync + Operating state pill
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    modifier = Modifier.weight(1f).padding(end = 8.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(44.dp)
-                            .clip(RoundedCornerShape(13.dp))
-                            .background(liveBadgeBg)
-                            .border(1.5.dp, liveBadgeBorder, RoundedCornerShape(13.dp))
-                            .semantics { contentDescription = "Telemetry status: $liveBadgeText" },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(16.dp)
-                                .clip(CircleShape)
-                                .background(liveBadgeColor)
-                        )
-                    }
+            // 1. TOP STATUS STRIP (Theme-aware header banner matching reference hierarchy)
+            FlowStatusHeaderStrip(
+                statusWord = operatingMode.statusWord,
+                badgeText = if (hasFault) "${telemetry?.alarmCount ?: 0} FLT" else operatingMode.shortBadge,
+                liveBadgeColor = liveBadgeColor,
+                stateAccent = stateAccent,
+                timestampText = lastTimestampText,
+                ageText = ageText,
+                rtdbConnected = rtdbConnected,
+                isCharging = isCharging,
+                isDischarging = isDischarging,
+                socInt = socInt
+            )
 
-                    Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                        Text(
-                            text = "Live Energy Flow",
-                            color = titleColor,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 18.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp)
-                        ) {
-                            Text(
-                                text = liveBadgeText,
-                                color = liveBadgeColor,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 10.sp,
-                                letterSpacing = 0.4.sp,
-                                maxLines = 1
-                            )
-                            Text(
-                                text = "· $lastTimestampText · $ageText",
-                                color = subtitleColor,
-                                style = TextStyle(fontFeatureSettings = "tnum"),
-                                fontWeight = FontWeight.Medium,
-                                fontSize = 12.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-                }
-
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(9.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(
-                        imageVector = if (rtdbConnected) Icons.Rounded.CloudDone else Icons.Rounded.CloudOff,
-                        contentDescription = if (rtdbConnected) "Firebase cloud connected" else "Firebase cloud offline",
-                        tint = if (rtdbConnected) emeraldDeep else mutedColor.copy(alpha = 0.65f),
-                        modifier = Modifier.size(23.dp)
-                    )
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(statusPillBg)
-                            .border(1.4.dp, statusPillBorder, RoundedCornerShape(10.dp))
-                            .padding(horizontal = 13.dp, vertical = 6.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = statusPillText,
-                            color = stateAccent,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 12.sp,
-                            letterSpacing = 0.4.sp,
-                            maxLines = 1
-                        )
-                    }
-                }
-            }
-
-            // Stale / Offline Warning Strip (shown only when telemetry is stale or gateway offline)
+            // Optional stale / offline notice strip
             AnimatedVisibility(
                 visible = isStale || isOffline,
                 enter = fadeIn() + expandVertically(),
                 exit = fadeOut() + shrinkVertically()
             ) {
-                val warnColor = if (isDark) {
-                    if (isStale) amber else danger
-                } else {
-                    if (isStale) Color(0xFFB45309) else Color(0xFFB91C1C)
-                }
-                val warnBg = if (isDark) {
-                    warnColor.copy(alpha = 0.14f)
-                } else {
-                    if (isStale) Color(0xFFFFFBEB) else Color(0xFFFEF2F2)
-                }
-                val warnBorder = if (isDark) {
-                    warnColor.copy(alpha = 0.42f)
-                } else {
-                    if (isStale) Color(0xFFFCD34D) else Color(0xFFFCA5A5)
-                }
+                val warnColor = if (isStale) warningColor else dangerColor
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(12.dp))
-                        .background(warnBg)
-                        .border(1.dp, warnBorder, RoundedCornerShape(12.dp))
-                        .padding(horizontal = 11.dp, vertical = 8.dp),
+                        .background(warnColor.copy(alpha = if (isDark) 0.14f else 0.10f))
+                        .border(1.dp, warnColor.copy(alpha = 0.44f), RoundedCornerShape(12.dp))
+                        .padding(horizontal = 10.dp, vertical = 7.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
@@ -400,1403 +446,1463 @@ fun LiveEnergyFlowHeroCard(
                     )
                     Text(
                         text = if (isStale) {
-                            "Stale telemetry (${freshness.label}) — flow animations paused until fresh data arrives."
+                            "Stale telemetry (${freshness.label}) — directional flow paused until fresh packet arrives."
                         } else {
-                            "Gateway offline — ${gatewayHealth.bmsLinkLabel}. Values reflect last received packet."
+                            "Gateway offline (${gatewayHealth.bmsLinkLabel}) — displaying last received values."
                         },
-                        color = warnColor,
-                        fontSize = 11.sp,
-                        lineHeight = 15.sp,
+                        color = if (isDark) p.textPrimary else warnColor,
+                        fontSize = 10.5.sp,
+                        lineHeight = 14.sp,
                         modifier = Modifier.weight(1f)
                     )
                 }
             }
 
-            // 2. Theme-Adaptive Visualization Surface
-            val vizBorder = if (isDark) p.border else Color(0xFFC8E0F4)
-            val vizTop = if (isDark) p.inset else Color(0xFFD9EEFF)
-            val vizMid = if (isDark) p.canvas else Color(0xFFEAF5FF)
-            val vizBottom = if (isDark) p.inset else Color(0xFFF3F9FF)
-
+            // 2. MAIN DYNAMIC ENERGY FLOW STAGE
             BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(22.dp))
-                    .border(1.dp, vizBorder, RoundedCornerShape(22.dp))
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(
+                        Brush.verticalGradient(
+                            if (isDark) {
+                                listOf(
+                                    p.inset,
+                                    p.canvas,
+                                    p.inset
+                                )
+                            } else {
+                                listOf(
+                                    p.inset.copy(alpha = 0.85f),
+                                    p.surface,
+                                    p.inset.copy(alpha = 0.72f)
+                                )
+                            }
+                        )
+                    )
+                    .border(1.dp, p.border.copy(alpha = if (isDark) 0.9f else 0.85f), RoundedCornerShape(20.dp))
             ) {
-                val compact = maxWidth < 330.dp
-                val batteryWidth = if (compact) 92.dp else 108.dp
-                val batteryHeight = if (compact) 152.dp else 174.dp
-                val arrowWidth = if (compact) 26.dp else 32.dp
-                val nodeHeight = if (compact) 128.dp else 142.dp
+                val compact = maxWidth < 338.dp
+                val nodeCardWidth = if (compact) 76.dp else 88.dp
+                val nodeCardHeight = if (compact) 142.dp else 158.dp
+                val wireWidth = if (compact) 28.dp else 36.dp
+                val batteryHeight = if (compact) 168.dp else 188.dp
 
-                Box(
+                val ambientGlowColor = when {
+                    hasFault -> dangerColor
+                    isCharging -> chargeColor
+                    isDischarging -> dischargeColor
+                    isStale -> warningColor
+                    isOffline -> mutedColor
+                    else -> p.accent
+                }
+
+                // Subtle background radial illumination & floor ring beneath the GigaPower battery
+                Canvas(
+                    modifier = Modifier
+                        .matchParentSize()
+                ) {
+                    if (size.width <= 0f || size.height <= 0f) return@Canvas
+                    val phase = flowPhase.value
+                    val pulse = if (isFlowAnimating) {
+                        0.88f + 0.12f * sin(phase * 2.0 * PI).toFloat()
+                    } else {
+                        1f
+                    }
+                    val centerX = size.width * 0.5f
+                    val centerY = size.height * 0.44f
+                    val glowRadius = (size.width * 0.42f).coerceAtLeast(1f)
+                    val baseAlpha = when {
+                        isFlowAnimating -> if (isDark) 0.22f else 0.16f
+                        isIdle -> if (isDark) 0.11f else 0.08f
+                        else -> if (isDark) 0.08f else 0.05f
+                    } * pulse
+
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(
+                                ambientGlowColor.copy(alpha = baseAlpha),
+                                p.accent.copy(alpha = baseAlpha * 0.35f),
+                                Color.Transparent
+                            ),
+                            center = Offset(centerX, centerY),
+                            radius = glowRadius
+                        ),
+                        center = Offset(centerX, centerY),
+                        radius = glowRadius
+                    )
+
+                    // subtle grid horizon lines (very light, futuristic depth)
+                    val gridLineColor = p.grid.copy(alpha = if (isDark) 0.22f else 0.28f)
+                    val horizonY = size.height * 0.60f
+                    drawLine(
+                        color = gridLineColor,
+                        start = Offset(0f, horizonY),
+                        end = Offset(size.width, horizonY),
+                        strokeWidth = 1f
+                    )
+                }
+
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(
-                            Brush.verticalGradient(
-                                colors = listOf(vizTop, vizMid, vizBottom)
-                            )
-                        )
-                ) {
-                    // Ambient theme-aware glow beneath the central battery
-                    val glowPrimary = when {
-                        hasFault -> danger.copy(alpha = if (isDark) 0.22f else 0.24f)
-                        isDark -> p.positive.copy(alpha = 0.16f)
-                        else -> Color(0x4234D399)
-                    }
-                    val glowSecondary = when {
-                        isDark -> p.accent.copy(alpha = 0.12f)
-                        else -> Color(0x1838BDF8)
-                    }
-                    Canvas(modifier = Modifier.matchParentSize()) {
-                        drawCircle(
-                            brush = Brush.radialGradient(
-                                colors = listOf(
-                                    glowPrimary,
-                                    glowSecondary,
-                                    Color.Transparent
-                                ),
-                                center = Offset(size.width * 0.5f, size.height * 0.42f),
-                                radius = size.width * 0.42f
-                            ),
-                            center = Offset(size.width * 0.5f, size.height * 0.42f),
-                            radius = size.width * 0.42f
-                        )
-                        // Subtle glowing floor arc beneath battery base
-                        val arcW = size.width * 0.52f
-                        val arcLeft = (size.width - arcW) * 0.5f
-                        val arcTop = if (compact) 126.dp.toPx() else 146.dp.toPx()
-                        drawArc(
-                            brush = Brush.horizontalGradient(
-                                listOf(
-                                    Color.Transparent,
-                                    p.positive.copy(alpha = if (isDark) 0.35f else 0.40f),
-                                    emeraldBright.copy(alpha = if (isDark) 0.55f else 0.66f),
-                                    p.accent.copy(alpha = if (isDark) 0.35f else 0.40f),
-                                    Color.Transparent
-                                ),
-                                startX = arcLeft,
-                                endX = arcLeft + arcW
-                            ),
-                            startAngle = 20f,
-                            sweepAngle = 140f,
-                            useCenter = false,
-                            topLeft = Offset(arcLeft, arcTop),
-                            size = Size(arcW, 38.dp.toPx()),
-                            style = Stroke(width = 2.5.dp.toPx(), cap = StrokeCap.Round)
-                        )
-                    }
-
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(
-                                horizontal = if (compact) 8.dp else 12.dp,
-                                vertical = if (compact) 12.dp else 16.dp
-                            ),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        // Horizontal 3-node energy flow: Grid Tower -> Lithium Battery -> Home Load
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.Center
-                        ) {
-                            // LEFT — GRID TOWER (Charge MOS path)
-                            val chargeMosOn = telemetry?.chargeMosfetOn
-                            GridTowerNodeCard(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(nodeHeight),
-                                chargeMosOn = chargeMosOn,
-                                isCharging = isCharging && isLive,
-                                currentText = if (isCharging && telemetry != null) {
-                                    String.format(Locale.US, "+%.1f A", telemetry.packCurrentA)
-                                } else null,
-                                compact = compact
-                            )
-
-                            // LEFT WIRE: Grid Tower -> Lithium Battery
-                            DirectionalFlowArrow(
-                                modifier = Modifier
-                                    .width(arrowWidth)
-                                    .height(34.dp),
-                                active = isCharging && isLive,
-                                enabled = chargeMosOn != false && !isOffline,
-                                phaseProvider = { flowPhase.value },
-                                activeColor = emeraldBright,
-                                idleColor = if (chargeMosOn == true) {
-                                    if (isDark) p.positive.copy(alpha = 0.65f) else Color(0xFF4ADE80)
-                                } else {
-                                    if (isDark) p.border else Color(0xFFCBD5E1)
-                                }
-                            )
-
-                            // CENTER — PREMIUM EMERALD LITHIUM BATTERY
-                            PremiumLithiumBatteryGraphic(
-                                socPercent = socInt,
-                                flowState = flowState,
-                                hasFault = hasFault,
-                                isOffline = isOffline,
-                                isStale = isStale,
-                                isLive = isLive,
-                                phaseProvider = { flowPhase.value },
-                                modifier = Modifier.size(width = batteryWidth, height = batteryHeight)
-                            )
-
-                            // RIGHT WIRE: Lithium Battery -> Home Load
-                            val dischargeMosOn = telemetry?.dischargeMosfetOn
-                            DirectionalFlowArrow(
-                                modifier = Modifier
-                                    .width(arrowWidth)
-                                    .height(34.dp),
-                                active = isDischarging && isLive,
-                                enabled = dischargeMosOn != false && !isOffline,
-                                phaseProvider = { flowPhase.value },
-                                activeColor = cyan,
-                                idleColor = if (dischargeMosOn == true) {
-                                    if (isDark) cyan.copy(alpha = 0.65f) else Color(0xFF38BDF8)
-                                } else {
-                                    if (isDark) p.border else Color(0xFFCBD5E1)
-                                }
-                            )
-
-                            // RIGHT — HOME LOAD (Discharge MOS path)
-                            HomeLoadNodeCard(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(nodeHeight),
-                                dischargeMosOn = dischargeMosOn,
-                                isDischarging = isDischarging && isLive,
-                                currentText = if (isDischarging && telemetry != null) {
-                                    String.format(Locale.US, "%.1f A", telemetry.packCurrentA)
-                                } else null,
-                                compact = compact
-                            )
-                        }
-
-                        // Operating Status Pill
-                        val statusCaptionAccent = when {
-                            hasFault -> danger
-                            isCharging -> emeraldDeep
-                            isStale -> amber
-                            isOffline -> mutedColor
-                            isDischarging -> cyanDeep
-                            else -> tealValue
-                        }
-                        val statusCaptionBg = if (isDark) {
-                            statusCaptionAccent.copy(alpha = 0.16f)
-                        } else {
-                            when {
-                                hasFault -> Color(0xFFFEE2E2)
-                                isCharging -> Color(0xFFECFDF5)
-                                isStale -> Color(0xFFFFFBEB)
-                                isOffline -> Color(0xFFF1F5F9)
-                                else -> Color(0xFFEDF7FF)
-                            }
-                        }
-                        val statusCaptionBorder = if (isDark) {
-                            statusCaptionAccent.copy(alpha = 0.48f)
-                        } else {
-                            when {
-                                hasFault -> Color(0xFFFCA5A5)
-                                isCharging -> Color(0xFF6EE7B7)
-                                isStale -> Color(0xFFFCD34D)
-                                isOffline -> Color(0xFFCBD5E1)
-                                else -> Color(0xFF93C5FD)
-                            }
-                        }
-                        val statusIconTint = when {
-                            hasFault -> danger
-                            isCharging -> if (isDark) p.positive else Color(0xFF16A34A)
-                            isDischarging -> cyanDeep
-                            isStale -> amber
-                            isOffline -> mutedColor
-                            else -> if (isDark) p.positive else Color(0xFF16A34A)
-                        }
-                        val statusIcon = when {
-                            hasFault -> Icons.Rounded.WarningAmber
-                            isCharging -> Icons.Rounded.BatteryChargingFull
-                            isDischarging -> Icons.Rounded.Power
-                            isStale -> Icons.Rounded.Schedule
-                            isOffline -> Icons.Rounded.ErrorOutline
-                            else -> Icons.Rounded.VerifiedUser
-                        }
-                        val statusMessage = when {
-                            hasFault -> "Protection fault active · ${telemetry?.alarmCount} alarm(s)"
-                            isCharging -> "Charging battery core · ${telemetry?.packPowerW?.let { String.format(Locale.US, "%.0f W", abs(it)) } ?: "--"}"
-                            isDischarging -> "Supplying load · ${telemetry?.packPowerW?.let { String.format(Locale.US, "%.0f W", abs(it)) } ?: "--"}"
-                            flowState == EnergyFlowState.IDLE -> "Standby / Idle · minimal current flow"
-                            else -> "Awaiting live JK BMS telemetry"
-                        }
-
-                        Row(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(50))
-                                .background(if (isDark) p.surface else Color.Transparent)
-                                .background(statusCaptionBg)
-                                .border(1.1.dp, statusCaptionBorder, RoundedCornerShape(50))
-                                .padding(horizontal = 14.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Icon(
-                                imageVector = statusIcon,
-                                contentDescription = null,
-                                tint = statusIconTint,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Text(
-                                text = statusMessage,
-                                color = if (isDark) {
-                                    when {
-                                        hasFault -> Color(0xFFFCA5A5)
-                                        isStale -> amber
-                                        isOffline -> subtitleColor
-                                        isCharging -> p.positive
-                                        else -> p.textPrimary
-                                    }
-                                } else {
-                                    when {
-                                        hasFault -> Color(0xFFB91C1C)
-                                        isStale -> Color(0xFFB45309)
-                                        isOffline -> subtitleColor
-                                        isCharging -> emeraldDeep
-                                        else -> tealValue
-                                    }
-                                },
-                                fontWeight = FontWeight.SemiBold,
-                                fontSize = if (compact) 10.5.sp else 12.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-
-                        // 3. Voltage, Current, and Power Cards beneath the visualization
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(if (compact) 6.dp else 8.dp)
-                        ) {
-                            EnergyMetricCard(
-                                modifier = Modifier.weight(1f),
-                                icon = Icons.Rounded.Speed,
-                                iconTint = if (isDark) p.accent else Color(0xFF0284C7),
-                                label = "VOLTAGE",
-                                value = telemetry?.let {
-                                    String.format(Locale.US, "%.2f V", it.packVoltageV)
-                                } ?: "--",
-                                valueColor = if (isDark) {
-                                    if (p.id == GigaPowerThemeId.CYBER_PURPLE) p.accent2 else p.accent
-                                } else {
-                                    tealValue
-                                },
-                                compact = compact
-                            )
-                            EnergyMetricCard(
-                                modifier = Modifier.weight(1f),
-                                icon = Icons.Rounded.ShowChart,
-                                iconTint = if (isDark) p.accent else Color(0xFF0284C7),
-                                label = "CURRENT",
-                                value = telemetry?.let {
-                                    val sign = if (it.packCurrentA > 0) "+" else ""
-                                    String.format(Locale.US, "%s%.2f A", sign, it.packCurrentA)
-                                } ?: "--",
-                                valueColor = when {
-                                    isCharging -> emeraldDeep
-                                    isDischarging -> cyanDeep
-                                    else -> titleColor
-                                },
-                                compact = compact
-                            )
-                            EnergyMetricCard(
-                                modifier = Modifier.weight(1f),
-                                icon = Icons.Rounded.Bolt,
-                                iconTint = if (isDark) p.accent else Color(0xFF0284C7),
-                                label = "POWER",
-                                value = telemetry?.let {
-                                    String.format(Locale.US, "%.0f W", abs(it.packPowerW))
-                                } ?: "--",
-                                valueColor = when {
-                                    hasFault -> danger
-                                    isCharging -> emeraldDeep
-                                    isDark -> p.textPrimary
-                                    else -> tealValue
-                                },
-                                compact = compact
-                            )
-                        }
-
-                        // 4. Honest telemetry source footer
-                        Text(
-                            text = "JK BMS charge & discharge paths only · No solar/grid/inverter sensors reported",
-                            color = subtitleColor,
-                            fontSize = if (compact) 9.5.sp else 10.5.sp,
-                            lineHeight = 14.sp,
-                            textAlign = TextAlign.Center,
-                            maxLines = 2,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun GridTowerNodeCard(
-    chargeMosOn: Boolean?,
-    isCharging: Boolean,
-    currentText: String?,
-    compact: Boolean,
-    modifier: Modifier = Modifier
-) {
-    val p = LocalGigaPowerPalette.current
-    val isDark = p.isDark
-
-    val borderColor = if (isDark) {
-        when (chargeMosOn) {
-            true -> if (isCharging) p.positive else p.positive.copy(alpha = 0.55f)
-            false -> p.danger.copy(alpha = 0.65f)
-            null -> p.border
-        }
-    } else {
-        when (chargeMosOn) {
-            true -> if (isCharging) Color(0xFF10B981) else Color(0xFF5EE3A0)
-            false -> Color(0xFFFCA5A5)
-            null -> Color(0xFFCBD5E1)
-        }
-    }
-    val topBg = if (isDark) {
-        p.surface
-    } else {
-        when (chargeMosOn) {
-            true -> Color(0xFFF6FFFA)
-            false -> Color(0xFFFFF7F7)
-            null -> Color(0xFFF8FAFC)
-        }
-    }
-    val bottomBg = if (isDark) {
-        p.inset
-    } else {
-        when (chargeMosOn) {
-            true -> if (isCharging) Color(0xFFD2F8E6) else Color(0xFFE3FBF0)
-            false -> Color(0xFFFEE8E8)
-            null -> Color(0xFFEEF2F6)
-        }
-    }
-    val overlayTint = if (isDark) {
-        when (chargeMosOn) {
-            true -> p.positive.copy(alpha = if (isCharging) 0.16f else 0.08f)
-            false -> p.danger.copy(alpha = 0.12f)
-            null -> Color.Transparent
-        }
-    } else {
-        Color.Transparent
-    }
-    val labelColor = if (isDark) {
-        when (chargeMosOn) {
-            true -> p.positive
-            false -> Color(0xFFF87171)
-            null -> p.textMuted
-        }
-    } else {
-        when (chargeMosOn) {
-            true -> Color(0xFF047857)
-            false -> Color(0xFFB91C1C)
-            null -> Color(0xFF475569)
-        }
-    }
-    val badgeColor = when (chargeMosOn) {
-        true -> if (isDark) p.positive else Color(0xFF16A34A)
-        false -> p.danger
-        null -> p.textMuted
-    }
-    val labelText = when (chargeMosOn) {
-        true -> "CHARGE\nMOS ON"
-        false -> "CHARGE\nMOS OFF"
-        null -> "CHARGE\nMOS --"
-    }
-
-    Column(
-        modifier = modifier
-            .shadow(
-                elevation = if (!isDark && isCharging) 5.dp else if (!isDark) 2.dp else 0.dp,
-                shape = RoundedCornerShape(18.dp),
-                ambientColor = borderColor.copy(alpha = 0.35f),
-                spotColor = borderColor.copy(alpha = 0.35f)
-            )
-            .clip(RoundedCornerShape(18.dp))
-            .background(Brush.verticalGradient(listOf(topBg, bottomBg)))
-            .background(overlayTint)
-            .border(
-                width = if (isCharging) 1.8.dp else 1.4.dp,
-                color = borderColor,
-                shape = RoundedCornerShape(18.dp)
-            )
-            .padding(horizontal = if (compact) 4.dp else 6.dp, vertical = 8.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.SpaceBetween
-    ) {
-        GridTowerIllustration(
-            badgeColor = badgeColor,
-            haloColor = if (isDark) p.surface else Color.White,
-            isDark = isDark,
-            isOff = chargeMosOn == false,
-            modifier = Modifier.size(if (compact) 48.dp else 56.dp)
-        )
-
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Text(
-                text = labelText,
-                color = labelColor,
-                fontWeight = FontWeight.ExtraBold,
-                fontSize = if (compact) 10.sp else 11.5.sp,
-                lineHeight = if (compact) 11.5.sp else 13.5.sp,
-                textAlign = TextAlign.Center,
-                maxLines = 2
-            )
-            Text(
-                text = currentText ?: "From Grid",
-                color = if (currentText != null) {
-                    if (isDark) p.positive else Color(0xFF047857)
-                } else {
-                    if (isDark) p.textMuted else Color(0xFF475569)
-                },
-                fontWeight = if (currentText != null) FontWeight.SemiBold else FontWeight.Medium,
-                fontSize = if (compact) 9.sp else 10.5.sp,
-                textAlign = TextAlign.Center,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(top = 2.dp)
-            )
-        }
-    }
-}
-
-@Composable
-private fun HomeLoadNodeCard(
-    dischargeMosOn: Boolean?,
-    isDischarging: Boolean,
-    currentText: String?,
-    compact: Boolean,
-    modifier: Modifier = Modifier
-) {
-    val p = LocalGigaPowerPalette.current
-    val isDark = p.isDark
-    val dischargeTone = if (isDark) Color(0xFF38BDF8) else Color(0xFF0284C7)
-
-    val borderColor = if (isDark) {
-        when (dischargeMosOn) {
-            true -> if (isDischarging) dischargeTone else dischargeTone.copy(alpha = 0.55f)
-            false -> p.danger.copy(alpha = 0.65f)
-            null -> p.border
-        }
-    } else {
-        when (dischargeMosOn) {
-            true -> if (isDischarging) Color(0xFF0284C7) else Color(0xFF60B6F5)
-            false -> Color(0xFFFCA5A5)
-            null -> Color(0xFFCBD5E1)
-        }
-    }
-    val topBg = if (isDark) {
-        p.surface
-    } else {
-        when (dischargeMosOn) {
-            true -> Color(0xFFF3FAFF)
-            false -> Color(0xFFFFF7F7)
-            null -> Color(0xFFF8FAFC)
-        }
-    }
-    val bottomBg = if (isDark) {
-        p.inset
-    } else {
-        when (dischargeMosOn) {
-            true -> if (isDischarging) Color(0xFFCEE8FD) else Color(0xFFDCF0FE)
-            false -> Color(0xFFFEE8E8)
-            null -> Color(0xFFEEF2F6)
-        }
-    }
-    val overlayTint = if (isDark) {
-        when (dischargeMosOn) {
-            true -> dischargeTone.copy(alpha = if (isDischarging) 0.16f else 0.08f)
-            false -> p.danger.copy(alpha = 0.12f)
-            null -> Color.Transparent
-        }
-    } else {
-        Color.Transparent
-    }
-    val labelColor = if (isDark) {
-        when (dischargeMosOn) {
-            true -> dischargeTone
-            false -> Color(0xFFF87171)
-            null -> p.textMuted
-        }
-    } else {
-        when (dischargeMosOn) {
-            true -> Color(0xFF0369A1)
-            false -> Color(0xFFB91C1C)
-            null -> Color(0xFF475569)
-        }
-    }
-    val badgeColor = when (dischargeMosOn) {
-        true -> if (isDark) p.positive else Color(0xFF16A34A)
-        false -> p.danger
-        null -> p.textMuted
-    }
-    val labelText = when (dischargeMosOn) {
-        true -> "LOAD\nMOS ON"
-        false -> "LOAD\nMOS OFF"
-        null -> "LOAD\nMOS --"
-    }
-
-    Column(
-        modifier = modifier
-            .shadow(
-                elevation = if (!isDark && isDischarging) 5.dp else if (!isDark) 2.dp else 0.dp,
-                shape = RoundedCornerShape(18.dp),
-                ambientColor = borderColor.copy(alpha = 0.35f),
-                spotColor = borderColor.copy(alpha = 0.35f)
-            )
-            .clip(RoundedCornerShape(18.dp))
-            .background(Brush.verticalGradient(listOf(topBg, bottomBg)))
-            .background(overlayTint)
-            .border(
-                width = if (isDischarging) 1.8.dp else 1.4.dp,
-                color = borderColor,
-                shape = RoundedCornerShape(18.dp)
-            )
-            .padding(horizontal = if (compact) 4.dp else 6.dp, vertical = 8.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.SpaceBetween
-    ) {
-        ModernHouseIllustration(
-            badgeColor = badgeColor,
-            haloColor = if (isDark) p.surface else Color.White,
-            isDark = isDark,
-            lightsOn = dischargeMosOn == true,
-            isOff = dischargeMosOn == false,
-            modifier = Modifier.size(if (compact) 48.dp else 56.dp)
-        )
-
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Text(
-                text = labelText,
-                color = labelColor,
-                fontWeight = FontWeight.ExtraBold,
-                fontSize = if (compact) 10.sp else 11.5.sp,
-                lineHeight = if (compact) 11.5.sp else 13.5.sp,
-                textAlign = TextAlign.Center,
-                maxLines = 2
-            )
-            Text(
-                text = currentText ?: "Home Load",
-                color = if (currentText != null) {
-                    if (isDark) dischargeTone else Color(0xFF0369A1)
-                } else {
-                    if (isDark) p.textMuted else Color(0xFF475569)
-                },
-                fontWeight = if (currentText != null) FontWeight.SemiBold else FontWeight.Medium,
-                fontSize = if (compact) 9.sp else 10.5.sp,
-                textAlign = TextAlign.Center,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(top = 2.dp)
-            )
-        }
-    }
-}
-
-/**
- * Crisp modern electricity transmission tower illustration with lattice bracing
- * and a live circular power-status badge.
- */
-@Composable
-private fun GridTowerIllustration(
-    badgeColor: Color,
-    haloColor: Color,
-    isDark: Boolean,
-    isOff: Boolean,
-    modifier: Modifier = Modifier
-) {
-    Canvas(modifier = modifier) {
-        val w = size.width
-        val h = size.height
-        val steelDark = if (isDark) Color(0xFFCBD5E1) else Color(0xFF123552)
-        val steelMid = if (isDark) Color(0xFF94A3B8) else Color(0xFF2B567A)
-        val haze = if (isDark) Color(0x3294A3B8) else Color(0x2864748B)
-        val strokeMain = (w * 0.036f).coerceAtLeast(1.4f)
-        val strokeBrace = (w * 0.023f).coerceAtLeast(1.0f)
-
-        // Faint distant substation silhouette for soft depth
-        drawRoundRect(
-            color = haze,
-            topLeft = Offset(w * 0.08f, h * 0.56f),
-            size = Size(w * 0.24f, h * 0.26f),
-            cornerRadius = CornerRadius(3f, 3f)
-        )
-        drawLine(
-            color = haze,
-            start = Offset(w * 0.04f, h * 0.82f),
-            end = Offset(w * 0.82f, h * 0.82f),
-            strokeWidth = strokeBrace,
-            cap = StrokeCap.Round
-        )
-
-        val cx = w * 0.44f
-        val topY = h * 0.12f
-        val arm1Y = h * 0.29f
-        val arm2Y = h * 0.47f
-        val waistY = h * 0.64f
-        val baseY = h * 0.82f
-
-        val topHalfW = w * 0.06f
-        val midHalfW = w * 0.10f
-        val waistHalfW = w * 0.145f
-        val baseHalfW = w * 0.23f
-
-        // Upper crown peak
-        drawLine(steelDark, Offset(cx, h * 0.06f), Offset(cx - topHalfW, arm1Y), strokeMain, StrokeCap.Round)
-        drawLine(steelDark, Offset(cx, h * 0.06f), Offset(cx + topHalfW, arm1Y), strokeMain, StrokeCap.Round)
-
-        // Main tapered lattice legs
-        drawLine(steelDark, Offset(cx - topHalfW, arm1Y), Offset(cx - midHalfW, arm2Y), strokeMain, StrokeCap.Round)
-        drawLine(steelDark, Offset(cx + topHalfW, arm1Y), Offset(cx + midHalfW, arm2Y), strokeMain, StrokeCap.Round)
-        drawLine(steelDark, Offset(cx - midHalfW, arm2Y), Offset(cx - waistHalfW, waistY), strokeMain, StrokeCap.Round)
-        drawLine(steelDark, Offset(cx + midHalfW, arm2Y), Offset(cx + waistHalfW, waistY), strokeMain, StrokeCap.Round)
-        drawLine(steelDark, Offset(cx - waistHalfW, waistY), Offset(cx - baseHalfW, baseY), strokeMain, StrokeCap.Round)
-        drawLine(steelDark, Offset(cx + waistHalfW, waistY), Offset(cx + baseHalfW, baseY), strokeMain, StrokeCap.Round)
-
-        // Two horizontal cross-arms + diagonal supports
-        val arm1HalfW = w * 0.29f
-        val arm2HalfW = w * 0.34f
-        drawLine(steelDark, Offset(cx - arm1HalfW, arm1Y), Offset(cx + arm1HalfW, arm1Y), strokeMain * 0.95f, StrokeCap.Round)
-        drawLine(steelMid, Offset(cx - arm1HalfW, arm1Y), Offset(cx - topHalfW * 0.4f, topY + h * 0.09f), strokeBrace, StrokeCap.Round)
-        drawLine(steelMid, Offset(cx + arm1HalfW, arm1Y), Offset(cx + topHalfW * 0.4f, topY + h * 0.09f), strokeBrace, StrokeCap.Round)
-
-        drawLine(steelDark, Offset(cx - arm2HalfW, arm2Y), Offset(cx + arm2HalfW, arm2Y), strokeMain * 0.95f, StrokeCap.Round)
-        drawLine(steelMid, Offset(cx - arm2HalfW, arm2Y), Offset(cx - topHalfW, arm1Y + h * 0.08f), strokeBrace, StrokeCap.Round)
-        drawLine(steelMid, Offset(cx + arm2HalfW, arm2Y), Offset(cx + topHalfW, arm1Y + h * 0.08f), strokeBrace, StrokeCap.Round)
-
-        // Ceramic insulator drops on cross-arm tips
-        val insLen = h * 0.06f
-        for (ix in listOf(cx - arm1HalfW + 1f, cx + arm1HalfW - 1f)) {
-            drawLine(steelMid, Offset(ix, arm1Y), Offset(ix, arm1Y + insLen), strokeBrace, StrokeCap.Round)
-        }
-        for (ix in listOf(cx - arm2HalfW + 1f, cx + arm2HalfW - 1f)) {
-            drawLine(steelMid, Offset(ix, arm2Y), Offset(ix, arm2Y + insLen), strokeBrace, StrokeCap.Round)
-        }
-
-        // Cross-bracing X-trusses
-        drawLine(steelMid, Offset(cx - topHalfW, arm1Y), Offset(cx + midHalfW, arm2Y), strokeBrace)
-        drawLine(steelMid, Offset(cx + topHalfW, arm1Y), Offset(cx - midHalfW, arm2Y), strokeBrace)
-        drawLine(steelMid, Offset(cx - midHalfW, arm2Y), Offset(cx + waistHalfW, waistY), strokeBrace)
-        drawLine(steelMid, Offset(cx + midHalfW, arm2Y), Offset(cx - waistHalfW, waistY), strokeBrace)
-        drawLine(steelMid, Offset(cx - waistHalfW, waistY), Offset(cx + baseHalfW, baseY), strokeBrace)
-        drawLine(steelMid, Offset(cx + waistHalfW, waistY), Offset(cx - baseHalfW, baseY), strokeBrace)
-        drawLine(steelMid, Offset(cx - waistHalfW, waistY), Offset(cx + waistHalfW, waistY), strokeBrace)
-
-        // Base anchor bar
-        drawLine(steelDark, Offset(cx - baseHalfW - w * 0.04f, baseY), Offset(cx + baseHalfW + w * 0.04f, baseY), strokeMain, StrokeCap.Round)
-
-        // Power status badge in bottom-right corner
-        drawEnergyBadge(
-            center = Offset(w * 0.80f, h * 0.67f),
-            radius = w * 0.17f,
-            badgeColor = badgeColor,
-            haloColor = haloColor,
-            isOff = isOff
-        )
-    }
-}
-
-/**
- * Crisp modern architectural house illustration with warm lit windows (when Load MOS is ON)
- * and a live circular power-status badge.
- */
-@Composable
-private fun ModernHouseIllustration(
-    badgeColor: Color,
-    haloColor: Color,
-    isDark: Boolean,
-    lightsOn: Boolean,
-    isOff: Boolean,
-    modifier: Modifier = Modifier
-) {
-    Canvas(modifier = modifier) {
-        val w = size.width
-        val h = size.height
-
-        // Soft sky glow behind house
-        drawCircle(
-            brush = Brush.radialGradient(
-                colors = listOf(
-                    if (lightsOn) Color(0x3838BDF8) else Color(0x1864748B),
-                    Color.Transparent
-                ),
-                center = Offset(w * 0.44f, h * 0.50f),
-                radius = w * 0.45f
-            ),
-            center = Offset(w * 0.44f, h * 0.50f),
-            radius = w * 0.45f
-        )
-
-        val wallLeft = w * 0.17f
-        val wallRight = w * 0.72f
-        val wallTop = h * 0.42f
-        val wallBottom = h * 0.82f
-        val wallW = wallRight - wallLeft
-        val wallH = wallBottom - wallTop
-        val roofPeakX = (wallLeft + wallRight) * 0.5f
-
-        // House main facade
-        drawRoundRect(
-            brush = Brush.verticalGradient(
-                colors = if (isDark) {
-                    listOf(Color(0xFFCBD5E1), Color(0xFF94A3B8))
-                } else {
-                    listOf(Color(0xFF94A8BC), Color(0xFF647B92))
-                },
-                startY = wallTop,
-                endY = wallBottom
-            ),
-            topLeft = Offset(wallLeft, wallTop),
-            size = Size(wallW, wallH),
-            cornerRadius = CornerRadius(3f, 3f)
-        )
-
-        // Subtle warm gable triangle under roof
-        val gablePath = Path().apply {
-            moveTo(roofPeakX, h * 0.19f)
-            lineTo(wallRight, wallTop + 2f)
-            lineTo(wallLeft, wallTop + 2f)
-            close()
-        }
-        drawPath(
-            path = gablePath,
-            brush = Brush.verticalGradient(
-                colors = if (isDark) {
-                    listOf(Color(0xFF94A3B8), Color(0xFF64748B))
-                } else {
-                    listOf(Color(0xFF7B93AB), Color(0xFF5A7188))
-                },
-                startY = h * 0.19f,
-                endY = wallTop
-            )
-        )
-
-        // Overhanging pitched modern roof
-        val roofPath = Path().apply {
-            moveTo(roofPeakX, h * 0.10f)
-            lineTo(w * 0.82f, h * 0.42f)
-            lineTo(w * 0.75f, h * 0.46f)
-            lineTo(roofPeakX, h * 0.21f)
-            lineTo(w * 0.14f, h * 0.46f)
-            lineTo(w * 0.07f, h * 0.42f)
-            close()
-        }
-        drawPath(
-            path = roofPath,
-            brush = Brush.linearGradient(
-                colors = if (isDark) {
-                    listOf(Color(0xFF334155), Color(0xFF64748B), Color(0xFF475569))
-                } else {
-                    listOf(Color(0xFF102A43), Color(0xFF2B4C6F), Color(0xFF1E3A5F))
-                },
-                start = Offset(w * 0.1f, h * 0.1f),
-                end = Offset(w * 0.8f, h * 0.45f)
-            )
-        )
-
-        val windowTopBrush = if (lightsOn) {
-            Brush.verticalGradient(listOf(Color(0xFFFDE68A), Color(0xFFF59E0B)))
-        } else {
-            Brush.verticalGradient(listOf(Color(0xFF94A3B8), Color(0xFF64748B)))
-        }
-
-        // Upper 2x2 gable window
-        val uwW = w * 0.15f
-        val uwH = h * 0.15f
-        val uwX = roofPeakX - uwW * 0.5f
-        val uwY = h * 0.31f
-        if (lightsOn) {
-            drawCircle(
-                color = Color(0x45FBBF24),
-                radius = w * 0.14f,
-                center = Offset(roofPeakX, uwY + uwH * 0.5f)
-            )
-        }
-        drawRoundRect(
-            brush = windowTopBrush,
-            topLeft = Offset(uwX, uwY),
-            size = Size(uwW, uwH),
-            cornerRadius = CornerRadius(2.5f, 2.5f)
-        )
-        drawLine(Color(0xFF334155), Offset(roofPeakX, uwY), Offset(roofPeakX, uwY + uwH), strokeWidth = 1.5f)
-        drawLine(Color(0xFF334155), Offset(uwX, uwY + uwH * 0.5f), Offset(uwX + uwW, uwY + uwH * 0.5f), strokeWidth = 1.5f)
-
-        // Centered front door
-        val doorW = w * 0.14f
-        val doorH = h * 0.21f
-        val doorX = roofPeakX - doorW * 0.5f
-        val doorY = wallBottom - doorH
-        drawRoundRect(
-            color = Color(0xFF334155),
-            topLeft = Offset(doorX, doorY),
-            size = Size(doorW, doorH),
-            cornerRadius = CornerRadius(2.5f, 2.5f)
-        )
-        drawCircle(
-            color = if (lightsOn) Color(0xFFFCD34D) else Color(0xFF94A3B8),
-            radius = 1.6.dp.toPx(),
-            center = Offset(doorX + doorW * 0.76f, doorY + doorH * 0.55f)
-        )
-
-        // Side lower lit windows
-        val lwW = w * 0.105f
-        val lwH = h * 0.115f
-        val lwY = h * 0.60f
-        for (lx in listOf(wallLeft + w * 0.045f, wallRight - w * 0.045f - lwW)) {
-            if (lightsOn) {
-                drawCircle(
-                    color = Color(0x38FBBF24),
-                    radius = w * 0.095f,
-                    center = Offset(lx + lwW * 0.5f, lwY + lwH * 0.5f)
-                )
-            }
-            drawRoundRect(
-                brush = windowTopBrush,
-                topLeft = Offset(lx, lwY),
-                size = Size(lwW, lwH),
-                cornerRadius = CornerRadius(2f, 2f)
-            )
-            drawRoundRect(
-                color = Color(0xFF334155),
-                topLeft = Offset(lx, lwY),
-                size = Size(lwW, lwH),
-                cornerRadius = CornerRadius(2f, 2f),
-                style = Stroke(width = 1.1f)
-            )
-        }
-
-        // Clean base foundation line
-        drawLine(
-            color = if (isDark) Color(0xFF94A3B8) else Color(0xFF334155),
-            start = Offset(wallLeft - w * 0.06f, wallBottom),
-            end = Offset(wallRight + w * 0.06f, wallBottom),
-            strokeWidth = 2.dp.toPx(),
-            cap = StrokeCap.Round
-        )
-
-        // Power status badge in bottom-right corner
-        drawEnergyBadge(
-            center = Offset(w * 0.80f, h * 0.67f),
-            radius = w * 0.17f,
-            badgeColor = badgeColor,
-            haloColor = haloColor,
-            isOff = isOff
-        )
-    }
-}
-
-private fun DrawScope.drawEnergyBadge(
-    center: Offset,
-    radius: Float,
-    badgeColor: Color,
-    haloColor: Color,
-    isOff: Boolean
-) {
-    // Crisp theme-matched outer halo ring
-    drawCircle(
-        color = haloColor,
-        radius = radius + 1.8.dp.toPx(),
-        center = center
-    )
-    drawCircle(
-        color = badgeColor,
-        radius = radius,
-        center = center
-    )
-    // Lightning bolt icon inside badge
-    val bolt = Path().apply {
-        moveTo(center.x + radius * 0.12f, center.y - radius * 0.56f)
-        lineTo(center.x - radius * 0.34f, center.y + radius * 0.08f)
-        lineTo(center.x + radius * 0.02f, center.y + radius * 0.08f)
-        lineTo(center.x - radius * 0.12f, center.y + radius * 0.56f)
-        lineTo(center.x + radius * 0.34f, center.y - radius * 0.08f)
-        lineTo(center.x - radius * 0.02f, center.y - radius * 0.08f)
-        close()
-    }
-    drawPath(path = bolt, color = Color.White)
-
-    if (isOff) {
-        drawLine(
-            color = Color.White,
-            start = Offset(center.x - radius * 0.55f, center.y - radius * 0.55f),
-            end = Offset(center.x + radius * 0.55f, center.y + radius * 0.55f),
-            strokeWidth = 2.dp.toPx(),
-            cap = StrokeCap.Round
-        )
-    }
-}
-
-/**
- * Realistic insulated power wire conduit and directional arrowhead
- * (Grid Tower -> Battery or Battery -> Home Load).
- * Remains completely stationary and subdued unless active live telemetry confirms flow.
- * Reads animation phase exclusively inside Canvas DrawScope to avoid Compose recompositions.
- */
-@Composable
-private fun DirectionalFlowArrow(
-    active: Boolean,
-    enabled: Boolean,
-    phaseProvider: () -> Float,
-    activeColor: Color,
-    idleColor: Color,
-    modifier: Modifier = Modifier
-) {
-    val p = LocalGigaPowerPalette.current
-    val isDark = p.isDark
-
-    Canvas(modifier = modifier) {
-        val w = size.width
-        val h = size.height
-        val cy = h * 0.5f
-
-        val wireStartX = 1.dp.toPx()
-        val tipX = w - 2.dp.toPx()
-        val wireEndX = (tipX - 4.5.dp.toPx()).coerceAtLeast(wireStartX + 4.dp.toPx())
-        val headBackX = (tipX - 6.5.dp.toPx()).coerceAtLeast(wireStartX + 2.dp.toPx())
-        val headHalfH = 5.5.dp.toPx()
-
-        val conduitColor = when {
-            active -> activeColor.copy(alpha = if (isDark) 0.28f else 0.22f)
-            enabled -> if (isDark) p.border else Color(0xFFDCE6F0)
-            else -> if (isDark) p.border.copy(alpha = 0.55f) else Color(0xFFE2E8F0)
-        }
-        val conductorColor = when {
-            active -> activeColor
-            enabled -> idleColor
-            else -> if (isDark) p.textMuted.copy(alpha = 0.30f) else Color(0xFFCBD5E1)
-        }
-
-        // Outer insulated cable sheath
-        drawLine(
-            color = conduitColor,
-            start = Offset(wireStartX, cy),
-            end = Offset(wireEndX, cy),
-            strokeWidth = 6.2.dp.toPx(),
-            cap = StrokeCap.Round
-        )
-
-        // Inner conductor track
-        drawLine(
-            color = conductorColor,
-            start = Offset(wireStartX, cy),
-            end = Offset(wireEndX, cy),
-            strokeWidth = if (active) 2.8.dp.toPx() else 2.2.dp.toPx(),
-            cap = StrokeCap.Round
-        )
-
-        // Terminal solder/connector caps at wire entry
-        drawCircle(
-            color = conductorColor,
-            radius = 2.0.dp.toPx(),
-            center = Offset(wireStartX + 1.dp.toPx(), cy)
-        )
-
-        // Directional traveling energy pulses ONLY while active live power flows
-        if (active) {
-            val phase = phaseProvider()
-            val span = (wireEndX - wireStartX).coerceAtLeast(1f)
-            val pulseAuraAlpha = 0.18f + 0.16f * sin(phase * 2.0 * PI).toFloat().coerceAtLeast(0f)
-
-            drawLine(
-                color = activeColor.copy(alpha = pulseAuraAlpha),
-                start = Offset(wireStartX, cy),
-                end = Offset(tipX, cy),
-                strokeWidth = 9.5.dp.toPx(),
-                cap = StrokeCap.Round
-            )
-
-            // Three evenly spaced energy packets gliding in the true flow direction
-            val packetCount = 3
-            for (i in 0 until packetCount) {
-                val u = (phase + i.toFloat() / packetCount.toFloat()) % 1f
-                val fade = sin(u * PI).toFloat().coerceIn(0f, 1f)
-                val px = wireStartX + u * span
-                drawCircle(
-                    color = activeColor.copy(alpha = 0.50f * fade),
-                    radius = 3.8.dp.toPx(),
-                    center = Offset(px, cy)
-                )
-                drawCircle(
-                    color = Color.White.copy(alpha = 0.95f * fade),
-                    radius = 1.8.dp.toPx(),
-                    center = Offset(px, cy)
-                )
-            }
-        }
-
-        // Crisp stationary directional chevron arrowhead
-        val headPath = Path().apply {
-            moveTo(headBackX, cy - headHalfH)
-            lineTo(tipX, cy)
-            lineTo(headBackX, cy + headHalfH)
-        }
-        drawPath(
-            path = headPath,
-            color = conductorColor,
-            style = Stroke(
-                width = if (active) 3.0.dp.toPx() else 2.5.dp.toPx(),
-                cap = StrokeCap.Round,
-                join = StrokeJoin.Round
-            )
-        )
-    }
-}
-
-/**
- * Premium 3D metallic cylindrical emerald-green Lithium Battery visualization.
- *
- * Fill level is accurately driven by actual JK BMS SOC (0..100%).
- * Motion (meniscus wave and energy particles) runs ONLY when live charging/discharging is confirmed.
- */
-@Composable
-private fun PremiumLithiumBatteryGraphic(
-    socPercent: Int?,
-    flowState: EnergyFlowState,
-    hasFault: Boolean,
-    isOffline: Boolean,
-    isStale: Boolean,
-    isLive: Boolean,
-    phaseProvider: () -> Float,
-    modifier: Modifier = Modifier
-) {
-    val hasValidSoc = socPercent != null && socPercent in 0..100
-    val targetFraction = if (hasValidSoc) (socPercent!!.coerceIn(0, 100) / 100f) else 0f
-    val animatedFill by animateFloatAsState(
-        targetValue = targetFraction,
-        animationSpec = tween(durationMillis = 650, easing = FastOutSlowInEasing),
-        label = "lithiumBatteryFill"
-    )
-    val isCharging = flowState == EnergyFlowState.CHARGING && isLive
-    val isDischarging = flowState == EnergyFlowState.DISCHARGING && isLive
-    val animateMotion = hasValidSoc && (isCharging || isDischarging)
-
-    val capBaseDark = when {
-        hasFault -> Color(0xFF7F1D1D)
-        isOffline || !hasValidSoc -> Color(0xFF334155)
-        isStale -> Color(0xFF92400E)
-        else -> Color(0xFF065F46)
-    }
-    val capHighlight = when {
-        hasFault -> Color(0xFFFCA5A5)
-        isOffline || !hasValidSoc -> Color(0xFF94A3B8)
-        isStale -> Color(0xFFFCD34D)
-        else -> Color(0xFF86EFAC)
-    }
-    val capMid = when {
-        hasFault -> Color(0xFFDC2626)
-        isOffline || !hasValidSoc -> Color(0xFF64748B)
-        isStale -> Color(0xFFD97706)
-        else -> Color(0xFF10B981)
-    }
-
-    val fillLight = when {
-        !hasValidSoc || isOffline -> Color(0xFF64748B)
-        hasFault -> Color(0xFFEF4444)
-        isStale -> Color(0xFFF59E0B)
-        else -> Color(0xFF4ADE80)
-    }
-    val fillMid = when {
-        !hasValidSoc || isOffline -> Color(0xFF475569)
-        hasFault -> Color(0xFFDC2626)
-        isStale -> Color(0xFFD97706)
-        else -> Color(0xFF16A34A)
-    }
-    val fillDeep = when {
-        !hasValidSoc || isOffline -> Color(0xFF1E293B)
-        hasFault -> Color(0xFF7F1D1D)
-        isStale -> Color(0xFF78350F)
-        else -> Color(0xFF065F46)
-    }
-
-    Box(modifier = modifier, contentAlignment = Alignment.Center) {
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val w = size.width
-            val h = size.height
-
-            // Soft contact shadow directly under battery base
-            drawOval(
-                color = Color(0x38052E16),
-                topLeft = Offset(w * 0.14f, h * 0.91f),
-                size = Size(w * 0.72f, h * 0.08f)
-            )
-
-            // 1. Machined dark-chrome top positive terminal button
-            val termW = w * 0.44f
-            val termH = 12.dp.toPx()
-            val termLeft = (w - termW) * 0.5f
-            val termTop = 2.dp.toPx()
-            drawRoundRect(
-                brush = Brush.horizontalGradient(
-                    colors = listOf(
-                        Color(0xFF0F172A),
-                        Color(0xFF334155),
-                        Color(0xFF94A3B8),
-                        Color(0xFF334155),
-                        Color(0xFF0F172A)
-                    ),
-                    startX = termLeft,
-                    endX = termLeft + termW
-                ),
-                topLeft = Offset(termLeft, termTop),
-                size = Size(termW, termH),
-                cornerRadius = CornerRadius(6.dp.toPx(), 6.dp.toPx())
-            )
-            // Specular top ridge on positive terminal
-            drawOval(
-                brush = Brush.horizontalGradient(
-                    listOf(Color(0xFF1E293B), Color(0xFF64748B), Color(0xFF1E293B)),
-                    startX = termLeft + 2.dp.toPx(),
-                    endX = termLeft + termW - 2.dp.toPx()
-                ),
-                topLeft = Offset(termLeft + 2.dp.toPx(), termTop + 1.dp.toPx()),
-                size = Size(termW - 4.dp.toPx(), 4.5.dp.toPx())
-            )
-
-            // 2. Outer cylindrical emerald battery shell
-            val bodyLeft = 4.dp.toPx()
-            val bodyW = w - bodyLeft * 2f
-            val bodyTop = termTop + termH - 2.dp.toPx()
-            val bodyH = h - bodyTop - 7.dp.toPx()
-            val outerCorner = CornerRadius(14.dp.toPx(), 14.dp.toPx())
-
-            // Metallic rim shell gradient (gives 3D cylindrical depth)
-            drawRoundRect(
-                brush = Brush.horizontalGradient(
-                    colors = listOf(capBaseDark, capMid, capHighlight, capMid, capBaseDark),
-                    startX = bodyLeft,
-                    endX = bodyLeft + bodyW
-                ),
-                topLeft = Offset(bodyLeft, bodyTop),
-                size = Size(bodyW, bodyH),
-                cornerRadius = outerCorner
-            )
-
-            // Deep dark emerald glass inner chamber
-            val rimPad = 3.2.dp.toPx()
-            val capBandH = 11.dp.toPx()
-            val cLeft = bodyLeft + rimPad
-            val cTop = bodyTop + capBandH
-            val cW = (bodyW - rimPad * 2f).coerceAtLeast(1f)
-            val cH = (bodyH - capBandH - 8.dp.toPx()).coerceAtLeast(1f)
-            val chamberCorner = CornerRadius(9.dp.toPx(), 9.dp.toPx())
-
-            drawRoundRect(
-                brush = Brush.horizontalGradient(
-                    colors = if (isOffline || !hasValidSoc) {
-                        listOf(Color(0xFF0F172A), Color(0xFF1E293B), Color(0xFF0F172A))
-                    } else if (hasFault) {
-                        listOf(Color(0xFF2B0707), Color(0xFF450A0A), Color(0xFF2B0707))
-                    } else {
-                        listOf(Color(0xFF031E12), Color(0xFF073B23), Color(0xFF031E12))
-                    },
-                    startX = cLeft,
-                    endX = cLeft + cW
-                ),
-                topLeft = Offset(cLeft, cTop),
-                size = Size(cW, cH),
-                cornerRadius = chamberCorner
-            )
-
-            // 3. Accurate SOC Fill inside chamber
-            if (hasValidSoc && animatedFill > 0.005f) {
-                val fillH = (cH * animatedFill).coerceIn(5.dp.toPx(), cH)
-                val fillTop = cTop + cH - fillH
-                val waveAmp = if (animateMotion) 2.6.dp.toPx() else 0f
-                val animPhase = if (animateMotion) phaseProvider() else 0f
-
-                val fillPath = Path().apply {
-                    moveTo(cLeft, cTop + cH)
-                    lineTo(cLeft, fillTop)
-                    if (waveAmp > 0f) {
-                        val segs = 14
-                        for (i in 0..segs) {
-                            val u = i.toFloat() / segs.toFloat()
-                            val x = cLeft + cW * u
-                            val wave = sin((u * 2.0 * PI) + (animPhase * 2.0 * PI)).toFloat() * waveAmp
-                            val y = (fillTop + wave).coerceIn(cTop, cTop + cH)
-                            lineTo(x, y)
-                        }
-                    } else {
-                        lineTo(cLeft + cW, fillTop)
-                    }
-                    lineTo(cLeft + cW, cTop + cH)
-                    close()
-                }
-
-                // Vertical body fill gradient
-                drawPath(
-                    path = fillPath,
-                    brush = Brush.verticalGradient(
-                        colors = listOf(fillLight, fillMid, fillDeep),
-                        startY = fillTop,
-                        endY = cTop + cH
-                    )
-                )
-
-                // Soft cylindrical side sheen overlay over the filled area
-                drawPath(
-                    path = fillPath,
-                    brush = Brush.horizontalGradient(
-                        colors = listOf(
-                            Color(0x55000000),
-                            Color(0x28FFFFFF),
-                            Color(0x00000000),
-                            Color(0x22FFFFFF),
-                            Color(0x55000000)
+                        .padding(
+                            horizontal = if (compact) 6.dp else 10.dp,
+                            vertical = if (compact) 12.dp else 14.dp
                         ),
-                        startX = cLeft,
-                        endX = cLeft + cW
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    // Horizontal 3-node diagram with dual-wire electrical pathways
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        val chargeMosOn = telemetry?.chargeMosfetOn
+                        val dischargeMosOn = telemetry?.dischargeMosfetOn
+
+                        // LEFT NODE: GRID + Solar (BMS Charge Path)
+                        EnergyEndpointNodeCard(
+                            title = "GRID",
+                            subtitle = "+ Solar",
+                            readingLabel = when {
+                                isCharging -> "Charging"
+                                chargeMosOn == false -> "MOS OFF"
+                                chargeMosOn == true -> "MOS ON"
+                                else -> "Charge Path"
+                            },
+                            currentText = if (isCharging) {
+                                LiveEnergyFlowEvaluator.formatCurrent(currentA, includePositiveSign = true)
+                            } else {
+                                "--"
+                            },
+                            powerText = if (isCharging) {
+                                LiveEnergyFlowEvaluator.formatPower(effectivePowerW, includeSign = true, useAbsolute = true)
+                            } else {
+                                "--"
+                            },
+                            accentColor = chargeColor,
+                            isActive = isCharging,
+                            isMosOff = chargeMosOn == false,
+                            compact = compact,
+                            modifier = Modifier
+                                .width(nodeCardWidth)
+                                .height(nodeCardHeight),
+                            illustration = {
+                                GridSolarIllustration(
+                                    primaryColor = if (isCharging) chargeColor else if (isDark) p.textPrimary else p.accent2,
+                                    secondaryColor = if (isCharging) p.positive else p.accent,
+                                    sunColor = p.warning,
+                                    mutedColor = p.textMuted,
+                                    isDim = chargeMosOn == false || isOffline,
+                                    modifier = Modifier.size(if (compact) 46.dp else 54.dp)
+                                )
+                            }
+                        )
+
+                        // LEFT DUAL-WIRE PATHWAY: Grid/Solar -> GigaPower Battery
+                        DualRailEnergyPathway(
+                            active = isCharging,
+                            enabled = chargeMosOn != false && !isOffline,
+                            isRightSide = false,
+                            activeColor = chargeColor,
+                            inactiveColor = p.border.copy(alpha = if (isDark) 0.9f else 1f),
+                            badgeSurfaceColor = if (isDark) p.inset else p.surface,
+                            phaseProvider = { flowPhase.value },
+                            modifier = Modifier
+                                .width(wireWidth)
+                                .height(batteryHeight * 0.80f)
+                        )
+
+                        // CENTER: REALISTIC 3D GIGAPOWER BATTERY ENCLOSURE
+                        GigaPowerBatteryEnclosure(
+                            socPercent = socInt,
+                            operatingMode = operatingMode,
+                            hasFault = hasFault,
+                            voltageV = voltageV,
+                            ringColor = ambientGlowColor,
+                            isFlowAnimating = isFlowAnimating,
+                            phaseProvider = { flowPhase.value },
+                            compact = compact,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(batteryHeight)
+                        )
+
+                        // RIGHT DUAL-WIRE PATHWAY: GigaPower Battery -> Home Load
+                        DualRailEnergyPathway(
+                            active = isDischarging,
+                            enabled = dischargeMosOn != false && !isOffline,
+                            isRightSide = true,
+                            activeColor = dischargeColor,
+                            inactiveColor = p.border.copy(alpha = if (isDark) 0.9f else 1f),
+                            badgeSurfaceColor = if (isDark) p.inset else p.surface,
+                            phaseProvider = { flowPhase.value },
+                            modifier = Modifier
+                                .width(wireWidth)
+                                .height(batteryHeight * 0.80f)
+                        )
+
+                        // RIGHT NODE: Home Load (BMS Discharge Path)
+                        EnergyEndpointNodeCard(
+                            title = "Home Load",
+                            subtitle = null,
+                            readingLabel = when {
+                                isDischarging -> "Discharging"
+                                dischargeMosOn == false -> "MOS OFF"
+                                dischargeMosOn == true -> "MOS ON"
+                                else -> "Load Path"
+                            },
+                            currentText = if (isDischarging) {
+                                LiveEnergyFlowEvaluator.formatCurrent(currentA, includePositiveSign = false)
+                            } else {
+                                "--"
+                            },
+                            powerText = if (isDischarging) {
+                                LiveEnergyFlowEvaluator.formatPower(effectivePowerW, includeSign = false, useAbsolute = true)
+                            } else {
+                                "--"
+                            },
+                            accentColor = dischargeColor,
+                            isActive = isDischarging,
+                            isMosOff = dischargeMosOn == false,
+                            compact = compact,
+                            modifier = Modifier
+                                .width(nodeCardWidth)
+                                .height(nodeCardHeight),
+                            illustration = {
+                                HomeLoadHouseIllustration(
+                                    roofColor = if (isDischarging) dischargeColor else p.accent2,
+                                    wallColor = if (isDark) Color(0xFFD8E4F0) else Color(0xFFF1F5F9),
+                                    windowGlowColor = p.warning,
+                                    foliageColor = p.positive,
+                                    outlineColor = if (isDark) p.border else p.textMuted.copy(alpha = 0.55f),
+                                    lightsOn = dischargeMosOn == true && !isOffline,
+                                    isDim = dischargeMosOn == false || isOffline,
+                                    modifier = Modifier.size(if (compact) 46.dp else 54.dp)
+                                )
+                            }
+                        )
+                    }
+
+                    // 3. CENTER OPERATING-STATE BANNER PILL
+                    val deadbandLabel = String.format(Locale.US, "%.2f", safeDeadband)
+                    val bannerText = when {
+                        hasFault -> "Protection fault active · ${telemetry?.alarmCount ?: 0} alarm(s)"
+                        isOffline -> "Gateway offline · flow paused"
+                        isStale -> "Telemetry stale · flow paused"
+                        isCharging -> "Charging battery (BMS) · ${LiveEnergyFlowEvaluator.formatPower(effectivePowerW)}"
+                        isDischarging -> "Discharging to load (BMS) · ${LiveEnergyFlowEvaluator.formatPower(effectivePowerW)}"
+                        isIdle -> "Standby · Idle (±$deadbandLabel A deadband)"
+                        else -> "Awaiting live JK BMS telemetry"
+                    }
+                    val bannerIcon = when {
+                        hasFault -> Icons.Rounded.WarningAmber
+                        isOffline -> Icons.Rounded.ErrorOutline
+                        isStale -> Icons.Rounded.Schedule
+                        isCharging -> Icons.Rounded.Bolt
+                        isDischarging -> Icons.Rounded.Power
+                        isIdle -> Icons.Rounded.VerifiedUser
+                        else -> Icons.Rounded.Info
+                    }
+                    OperatingStateBannerPill(
+                        text = bannerText,
+                        icon = bannerIcon,
+                        accentColor = stateAccent,
+                        compact = compact
                     )
-                )
+                }
+            }
 
-                // Luminous meniscus rim at exact SOC surface
-                val rimY = fillTop.coerceIn(cTop + 1.5.dp.toPx(), cTop + cH - 1.5.dp.toPx())
-                drawLine(
-                    color = Color.White.copy(alpha = 0.65f),
-                    start = Offset(cLeft + 3.dp.toPx(), rimY),
-                    end = Offset(cLeft + cW - 3.dp.toPx(), rimY),
-                    strokeWidth = 1.6.dp.toPx(),
-                    cap = StrokeCap.Round
+            // 4. THREE LIVE METRIC CARDS (VOLTAGE, CURRENT, POWER) WITH GENUINE SPARKLINES
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                LiveMetricSparkCard(
+                    icon = Icons.Rounded.Speed,
+                    label = "VOLTAGE",
+                    value = LiveEnergyFlowEvaluator.formatVoltage(voltageV),
+                    accentColor = voltageColor,
+                    valueColor = if (isOffline && voltageV == null) p.textMuted else voltageColor,
+                    series = voltageSeries,
+                    modifier = Modifier.weight(1f)
                 )
+                LiveMetricSparkCard(
+                    icon = Icons.Rounded.ShowChart,
+                    label = "CURRENT",
+                    value = LiveEnergyFlowEvaluator.formatCurrent(currentA, includePositiveSign = true, compactIdleZero = true),
+                    accentColor = when {
+                        isCharging -> chargeColor
+                        isDischarging -> dischargeColor
+                        else -> p.accent
+                    },
+                    valueColor = when {
+                        hasFault -> dangerColor
+                        isCharging -> chargeColor
+                        isDischarging -> dischargeColor
+                        else -> p.textPrimary
+                    },
+                    series = currentSeries,
+                    modifier = Modifier.weight(1f)
+                )
+                LiveMetricSparkCard(
+                    icon = Icons.Rounded.Bolt,
+                    label = "POWER",
+                    value = LiveEnergyFlowEvaluator.formatPower(effectivePowerW, includeSign = false, useAbsolute = true),
+                    accentColor = when {
+                        hasFault -> dangerColor
+                        isCharging -> chargeColor
+                        isDischarging -> dischargeColor
+                        else -> voltageColor
+                    },
+                    valueColor = when {
+                        hasFault -> dangerColor
+                        isCharging -> chargeColor
+                        isDischarging -> dischargeColor
+                        else -> p.textPrimary
+                    },
+                    series = powerSeries,
+                    modifier = Modifier.weight(1f)
+                )
+            }
 
-                // Rising (charge) / descending (discharge) energy bubbles ONLY while active
-                if (animateMotion) {
-                    val count = 5
-                    for (i in 0 until count) {
-                        val seed = (i * 0.21f + animPhase) % 1f
-                        val travel = if (isCharging) (1f - seed) else seed
-                        val py = fillTop + 5.dp.toPx() + travel * (fillH - 10.dp.toPx()).coerceAtLeast(1f)
-                        val px = cLeft + cW * (0.20f + (i % 3) * 0.30f) +
-                            sin((animPhase * 2.0 * PI) + i * 1.3).toFloat() * 2.2.dp.toPx()
-                        val alpha = (sin(seed * PI).toFloat() * 0.72f).coerceIn(0f, 0.8f)
-                        drawCircle(
-                            color = Color.White.copy(alpha = alpha),
-                            radius = (1.6f + (i % 2) * 0.8f).dp.toPx(),
-                            center = Offset(px.coerceIn(cLeft + 4.dp.toPx(), cLeft + cW - 4.dp.toPx()), py)
+            // 5. Optional compact BMS diagnostics strip (strictly genuine fields if available)
+            val cellSpreadMv = telemetry?.cellDiffMv?.takeIf { it.isFinite() && it >= 0.0 }
+            val mosTempC = telemetry?.mosfetTempC?.takeIf { it.isFinite() }
+            if (cellSpreadMv != null || mosTempC != null || cycleDisplay.value != null) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(p.inset.copy(alpha = if (isDark) 0.72f else 0.75f))
+                        .border(1.dp, p.border.copy(alpha = 0.75f), RoundedCornerShape(12.dp))
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (cellSpreadMv != null) {
+                        val spreadText = "${cellSpreadMv.roundToInt()} mV"
+                        MiniDiagItem(
+                            label = "CELL Δ",
+                            value = spreadText,
+                            valueColor = if (cellSpreadMv >= 60.0) warningColor else p.textPrimary
+                        )
+                    }
+                    if (mosTempC != null) {
+                        val mosText = String.format(Locale.US, "%.1f°C", mosTempC)
+                        MiniDiagItem(
+                            label = "MOS",
+                            value = mosText,
+                            valueColor = if (mosTempC >= 65.0) dangerColor else p.textPrimary
+                        )
+                    }
+                    if (cycleDisplay.value != null) {
+                        MiniDiagItem(
+                            label = "CYCLES",
+                            value = cycleDisplay.valueText,
+                            valueColor = p.textPrimary
                         )
                     }
                 }
             }
 
-            // Glossy vertical glass reflections (left & right rails)
-            drawRoundRect(
-                brush = Brush.verticalGradient(
-                    listOf(Color(0x52FFFFFF), Color(0x16FFFFFF), Color(0x00FFFFFF)),
-                    startY = cTop,
-                    endY = cTop + cH
-                ),
-                topLeft = Offset(cLeft + 4.5.dp.toPx(), cTop + 4.dp.toPx()),
-                size = Size(3.5.dp.toPx(), cH - 8.dp.toPx()),
-                cornerRadius = CornerRadius(2.dp.toPx(), 2.dp.toPx())
-            )
-            drawRoundRect(
-                color = Color(0x28FFFFFF),
-                topLeft = Offset(cLeft + cW - 7.dp.toPx(), cTop + 8.dp.toPx()),
-                size = Size(2.dp.toPx(), cH - 16.dp.toPx()),
-                cornerRadius = CornerRadius(1.dp.toPx(), 1.dp.toPx())
-            )
-
-            // Subtle outer specular rim border
-            drawRoundRect(
-                color = capHighlight.copy(alpha = 0.65f),
-                topLeft = Offset(bodyLeft, bodyTop),
-                size = Size(bodyW, bodyH),
-                cornerRadius = outerCorner,
-                style = Stroke(width = 1.2.dp.toPx())
-            )
-        }
-
-        // Centered prominent SOC readout + bottom "Lithium Battery" badge
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(top = 24.dp, bottom = 18.dp, start = 10.dp, end = 10.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.SpaceBetween
-        ) {
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                modifier = Modifier.padding(top = 8.dp)
-            ) {
-                Text(
-                    text = socPercent?.let { "$it%" } ?: "--%",
-                    color = Color.White,
-                    style = TextStyle(
-                        fontFeatureSettings = "tnum",
-                        shadow = Shadow(
-                            color = Color(0x99022C22),
-                            offset = Offset(0f, 2f),
-                            blurRadius = 6f
-                        )
-                    ),
-                    fontWeight = FontWeight.ExtraBold,
-                    fontSize = 26.sp,
-                    maxLines = 1
-                )
-                Text(
-                    text = when {
-                        hasFault -> "FAULT"
-                        isOffline -> "OFFLINE"
-                        isStale -> "STALE"
-                        hasValidSoc -> "SOC"
-                        else -> "WAIT"
-                    },
-                    color = Color(0xFFF0FDF4),
-                    style = TextStyle(
-                        shadow = Shadow(
-                            color = Color(0x88022C22),
-                            offset = Offset(0f, 1f),
-                            blurRadius = 4f
-                        )
-                    ),
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 10.5.sp,
-                    letterSpacing = 1.sp,
-                    maxLines = 1
-                )
-            }
-
-            // Bottom glossy dark-green inset badge: Leaf icon + "Lithium Battery"
+            // 6. BOTTOM PATH LEGEND
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(9.dp))
-                    .background(Color(0xCC042818))
-                    .border(0.9.dp, Color(0x884ADE80), RoundedCornerShape(9.dp))
-                    .padding(horizontal = 6.dp, vertical = 5.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.Center
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(p.inset.copy(alpha = if (isDark) 0.80f else 0.80f))
+                    .border(1.dp, p.border, RoundedCornerShape(14.dp))
+                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                LeafGlyph(
-                    color = if (hasFault) Color(0xFFFCA5A5) else Color(0xFF4ADE80),
+                LegendChip(
+                    dotColor = chargeColor,
+                    label = "Charge → Batt",
+                    active = isCharging
+                )
+                LegendChip(
+                    dotColor = dischargeColor,
+                    label = "Batt → Load",
+                    active = isDischarging
+                )
+                LegendChip(
+                    dotColor = mutedColor,
+                    label = "Idle / Standby",
+                    active = isIdle
+                )
+            }
+
+            // 7. HONEST TELEMETRY DISCLAIMER STRIP
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(p.inset.copy(alpha = if (isDark) 0.68f else 0.65f))
+                    .border(1.dp, p.border.copy(alpha = 0.85f), RoundedCornerShape(14.dp))
+                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Info,
+                    contentDescription = "Sensor scope notice",
+                    tint = p.textMuted,
                     modifier = Modifier.size(16.dp)
                 )
                 Text(
-                    text = "Lithium\nBattery",
-                    color = Color.White,
-                    fontWeight = FontWeight.SemiBold,
-                    fontSize = 9.2.sp,
-                    lineHeight = 10.5.sp,
-                    textAlign = TextAlign.Start,
-                    modifier = Modifier.padding(start = 4.dp),
-                    maxLines = 2
+                    text = "JK BMS charge & discharge paths only · No solar/grid/inverter sensors reported",
+                    color = p.textMuted,
+                    fontSize = 10.5.sp,
+                    lineHeight = 14.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
                 )
+            }
+        }
+    }
+}
+
+private fun resolveDischargeAccent(palette: GigaPowerPalette): Color {
+    return when (palette.id) {
+        GigaPowerThemeId.CYBER_PURPLE -> palette.accent2
+        GigaPowerThemeId.EMERALD_PRO -> Color(0xFF38BDF8)
+        GigaPowerThemeId.MIDNIGHT_BLUE -> palette.accent2
+        GigaPowerThemeId.ARCTIC_LIGHT -> palette.accent
+    }
+}
+
+@Composable
+private fun FlowStatusHeaderStrip(
+    statusWord: String,
+    badgeText: String,
+    liveBadgeColor: Color,
+    stateAccent: Color,
+    timestampText: String,
+    ageText: String,
+    rtdbConnected: Boolean,
+    isCharging: Boolean,
+    isDischarging: Boolean,
+    socInt: Int?
+) {
+    val p = LocalGigaPowerPalette.current
+    val isDark = p.isDark
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .background(
+                Brush.horizontalGradient(
+                    if (isDark) {
+                        listOf(p.surface, p.inset, p.surface)
+                    } else {
+                        listOf(p.inset.copy(alpha = 0.72f), p.surface, p.inset.copy(alpha = 0.60f))
+                    }
+                )
+            )
+            .border(1.dp, p.border, RoundedCornerShape(18.dp))
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier
+                .weight(1f)
+                .padding(end = 8.dp)
+        ) {
+            // Glowing circular battery status ring
+            Box(
+                modifier = Modifier
+                    .size(42.dp)
+                    .clip(CircleShape)
+                    .background(liveBadgeColor.copy(alpha = if (isDark) 0.14f else 0.12f))
+                    .border(2.dp, liveBadgeColor.copy(alpha = 0.85f), CircleShape)
+                    .semantics {
+                        contentDescription = "Telemetry status: $statusWord, operating state: $badgeText"
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                MiniBatteryGlyph(
+                    fillRatio = ((socInt ?: 0) / 100f).coerceIn(0f, 1f),
+                    hasSoc = socInt != null,
+                    tint = liveBadgeColor,
+                    isCharging = isCharging,
+                    isDischarging = isDischarging,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "Live Energy Flow",
+                    color = p.textPrimary,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 15.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        text = statusWord,
+                        color = liveBadgeColor,
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 10.sp,
+                        letterSpacing = 0.4.sp,
+                        maxLines = 1
+                    )
+                    Text(
+                        text = "· $timestampText · $ageText",
+                        color = p.textMuted,
+                        style = TextStyle(fontFeatureSettings = "tnum"),
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 10.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                imageVector = if (rtdbConnected) Icons.Rounded.CloudDone else Icons.Rounded.CloudOff,
+                contentDescription = if (rtdbConnected) "Cloud connected" else "Cloud offline",
+                tint = if (rtdbConnected) p.positive else p.textMuted.copy(alpha = 0.65f),
+                modifier = Modifier.size(21.dp)
+            )
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(stateAccent.copy(alpha = if (isDark) 0.16f else 0.12f))
+                    .border(1.3.dp, stateAccent.copy(alpha = 0.65f), RoundedCornerShape(10.dp))
+                    .padding(horizontal = 11.dp, vertical = 5.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = badgeText,
+                    color = stateAccent,
+                    fontWeight = FontWeight.ExtraBold,
+                    fontSize = 11.sp,
+                    letterSpacing = 0.4.sp,
+                    maxLines = 1
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun MiniBatteryGlyph(
+    fillRatio: Float,
+    hasSoc: Boolean,
+    tint: Color,
+    isCharging: Boolean,
+    isDischarging: Boolean,
+    modifier: Modifier = Modifier
+) {
+    Canvas(modifier = modifier) {
+        if (size.width <= 0f || size.height <= 0f) return@Canvas
+        val w = size.width
+        val h = size.height
+        val bodyLeft = w * 0.22f
+        val bodyTop = h * 0.18f
+        val bodyW = w * 0.56f
+        val bodyH = h * 0.74f
+
+        // Cap
+        drawRoundRect(
+            color = tint,
+            topLeft = Offset(w * 0.36f, h * 0.08f),
+            size = Size(w * 0.28f, h * 0.10f),
+            cornerRadius = CornerRadius(2f, 2f)
+        )
+        // Outer shell
+        drawRoundRect(
+            color = tint,
+            topLeft = Offset(bodyLeft, bodyTop),
+            size = Size(bodyW, bodyH),
+            cornerRadius = CornerRadius(3f, 3f),
+            style = Stroke(width = 1.6.dp.toPx())
+        )
+        if (hasSoc && fillRatio.isFinite()) {
+            val innerPad = 2.2.dp.toPx()
+            val innerW = (bodyW - innerPad * 2f).coerceAtLeast(1f)
+            val innerMaxH = (bodyH - innerPad * 2f).coerceAtLeast(1f)
+            val fillH = (innerMaxH * fillRatio.coerceIn(0.08f, 1f))
+            drawRoundRect(
+                color = tint.copy(alpha = if (isCharging || isDischarging) 0.90f else 0.65f),
+                topLeft = Offset(bodyLeft + innerPad, bodyTop + innerPad + (innerMaxH - fillH)),
+                size = Size(innerW, fillH),
+                cornerRadius = CornerRadius(1.5f, 1.5f)
+            )
+        }
+    }
+}
+
+@Composable
+private fun EnergyEndpointNodeCard(
+    title: String,
+    subtitle: String?,
+    readingLabel: String,
+    currentText: String,
+    powerText: String,
+    accentColor: Color,
+    isActive: Boolean,
+    isMosOff: Boolean,
+    compact: Boolean,
+    illustration: @Composable () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val p = LocalGigaPowerPalette.current
+    val isDark = p.isDark
+
+    val borderColor = when {
+        isActive -> accentColor
+        isMosOff -> p.danger.copy(alpha = 0.60f)
+        else -> p.border.copy(alpha = if (isDark) 0.95f else 1f)
+    }
+    val cardTop = if (isDark) p.surface else p.surface
+    val cardBottom = if (isDark) p.inset else p.inset.copy(alpha = 0.65f)
+    val metricBg = if (isDark) {
+        p.canvas.copy(alpha = 0.85f)
+    } else {
+        p.inset.copy(alpha = 0.92f)
+    }
+    val valueTint = when {
+        isActive -> accentColor
+        isMosOff -> p.danger
+        else -> p.textMuted
+    }
+
+    Column(
+        modifier = modifier
+            .shadow(
+                elevation = if (isActive && !isDark) 5.dp else if (!isDark) 2.dp else 0.dp,
+                shape = RoundedCornerShape(16.dp),
+                ambientColor = borderColor.copy(alpha = 0.35f),
+                spotColor = borderColor.copy(alpha = 0.35f)
+            )
+            .clip(RoundedCornerShape(16.dp))
+            .background(Brush.verticalGradient(listOf(cardTop, cardBottom)))
+            .background(
+                if (isActive) accentColor.copy(alpha = if (isDark) 0.11f else 0.06f)
+                else Color.Transparent
+            )
+            .border(
+                width = if (isActive) 1.7.dp else 1.1.dp,
+                color = borderColor,
+                shape = RoundedCornerShape(16.dp)
+            )
+            .padding(horizontal = if (compact) 4.dp else 6.dp, vertical = 7.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.SpaceBetween
+    ) {
+        illustration()
+
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(
+                text = title,
+                color = p.textPrimary,
+                fontWeight = FontWeight.ExtraBold,
+                fontSize = if (compact) 9.5.sp else 11.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.Center
+            )
+            if (subtitle != null) {
+                Text(
+                    text = subtitle,
+                    color = if (isActive) accentColor else p.textMuted,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = if (compact) 8.sp else 9.sp,
+                    maxLines = 1,
+                    textAlign = TextAlign.Center
+                )
+            }
+        }
+
+        // Inner reading box (strictly genuine BMS readings when active, "--" otherwise)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(metricBg)
+                .border(
+                    width = 0.9.dp,
+                    color = if (isActive) accentColor.copy(alpha = 0.45f) else p.border.copy(alpha = 0.7f),
+                    shape = RoundedCornerShape(10.dp)
+                )
+                .padding(horizontal = 3.dp, vertical = 4.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text(
+                text = readingLabel,
+                color = if (isActive) accentColor else if (isMosOff) p.danger else p.textMuted,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = if (compact) 7.5.sp else 8.2.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = currentText,
+                color = valueTint,
+                style = TextStyle(fontFeatureSettings = "tnum"),
+                fontWeight = FontWeight.ExtraBold,
+                fontSize = if (compact) 9.sp else 10.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = powerText,
+                color = if (isActive) p.textPrimary else p.textMuted,
+                style = TextStyle(fontFeatureSettings = "tnum"),
+                fontWeight = FontWeight.Bold,
+                fontSize = if (compact) 7.8.sp else 8.6.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+/**
+ * Dual-rail rounded electrical pathway connecting Left/Right nodes to the central GigaPower battery.
+ * Displays circular (+) and (-) badges and animates directional chevrons ONLY when [active] is true.
+ */
+@Composable
+private fun DualRailEnergyPathway(
+    active: Boolean,
+    enabled: Boolean,
+    isRightSide: Boolean,
+    activeColor: Color,
+    inactiveColor: Color,
+    badgeSurfaceColor: Color,
+    phaseProvider: () -> Float,
+    modifier: Modifier = Modifier
+) {
+    val railColor = when {
+        active -> activeColor
+        enabled -> inactiveColor
+        else -> inactiveColor.copy(alpha = 0.45f)
+    }
+
+    Box(modifier = modifier) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val w = size.width
+            val h = size.height
+            if (w <= 0f || h <= 0f) return@Canvas
+
+            val midY = h * 0.50f
+            val topRailY = h * 0.14f
+            val botRailY = h * 0.86f
+            val innerTopY = midY - h * 0.08f
+            val innerBotY = midY + h * 0.08f
+            val leftX = 0f
+            val rightX = w
+            val padX = (w * 0.24f).coerceAtLeast(5.dp.toPx())
+            val bendX1 = if (!isRightSide) padX else rightX - padX
+            val bendX2 = if (!isRightSide) rightX - padX else padX
+
+            // Upper positive rail points (always ordered left -> right so flow matches direction!)
+            val topPoints = if (!isRightSide) {
+                listOf(
+                    Offset(leftX, innerTopY),
+                    Offset(bendX1, innerTopY),
+                    Offset(bendX1, topRailY),
+                    Offset(bendX2, topRailY),
+                    Offset(bendX2, innerTopY),
+                    Offset(rightX, innerTopY)
+                )
+            } else {
+                listOf(
+                    Offset(leftX, innerTopY),
+                    Offset(bendX2, innerTopY),
+                    Offset(bendX2, topRailY),
+                    Offset(bendX1, topRailY),
+                    Offset(bendX1, innerTopY),
+                    Offset(rightX, innerTopY)
+                )
+            }
+
+            // Lower negative rail points (always ordered left -> right!)
+            val botPoints = if (!isRightSide) {
+                listOf(
+                    Offset(leftX, innerBotY),
+                    Offset(bendX1, innerBotY),
+                    Offset(bendX1, botRailY),
+                    Offset(bendX2, botRailY),
+                    Offset(bendX2, innerBotY),
+                    Offset(rightX, innerBotY)
+                )
+            } else {
+                listOf(
+                    Offset(leftX, innerBotY),
+                    Offset(bendX2, innerBotY),
+                    Offset(bendX2, botRailY),
+                    Offset(bendX1, botRailY),
+                    Offset(bendX1, innerBotY),
+                    Offset(rightX, innerBotY)
+                )
+            }
+
+            val topPath = buildPolylinePath(topPoints)
+            val botPath = buildPolylinePath(botPoints)
+
+            // Outer glow rail when active
+            if (active) {
+                drawPath(
+                    path = topPath,
+                    color = railColor.copy(alpha = 0.28f),
+                    style = Stroke(width = 7.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+                )
+                drawPath(
+                    path = botPath,
+                    color = railColor.copy(alpha = 0.28f),
+                    style = Stroke(width = 7.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+                )
+            }
+
+            // Primary rail strokes
+            val strokeW = if (active) 2.4.dp.toPx() else 1.8.dp.toPx()
+            drawPath(
+                path = topPath,
+                color = railColor.copy(alpha = if (active) 0.92f else 0.55f),
+                style = Stroke(width = strokeW, cap = StrokeCap.Round, join = StrokeJoin.Round)
+            )
+            drawPath(
+                path = botPath,
+                color = railColor.copy(alpha = if (active) 0.92f else 0.55f),
+                style = Stroke(width = strokeW, cap = StrokeCap.Round, join = StrokeJoin.Round)
+            )
+
+            // Animated glowing particles + directional chevrons along the rails ONLY when active
+            if (active) {
+                val phase = phaseProvider().coerceIn(0f, 1f)
+                val particleCount = 3
+                for (i in 0 until particleCount) {
+                    val t = (phase + i.toFloat() / particleCount.toFloat()) % 1f
+                    drawPointAndChevronOnPolyline(
+                        points = topPoints,
+                        fraction = t,
+                        color = railColor,
+                        arrowSize = 3.6.dp.toPx()
+                    )
+                    drawPointAndChevronOnPolyline(
+                        points = botPoints,
+                        fraction = (t + 0.16f) % 1f,
+                        color = railColor,
+                        arrowSize = 3.6.dp.toPx()
+                    )
+                }
+            }
+
+            // Circular (+) and (-) polarity terminal badges on the battery-side vertical bus rails
+            val badgeRadius = 6.2.dp.toPx()
+            val badgeX = bendX2
+            val posBadgeCenter = Offset(badgeX, topRailY + (innerTopY - topRailY) * 0.42f)
+            val negBadgeCenter = Offset(badgeX, botRailY - (botRailY - innerBotY) * 0.42f)
+
+            drawPolarityBadge(
+                center = posBadgeCenter,
+                radius = badgeRadius,
+                isPositive = true,
+                strokeColor = railColor,
+                fillColor = badgeSurfaceColor
+            )
+            drawPolarityBadge(
+                center = negBadgeCenter,
+                radius = badgeRadius,
+                isPositive = false,
+                strokeColor = railColor,
+                fillColor = badgeSurfaceColor
+            )
+        }
+    }
+}
+
+private fun buildPolylinePath(points: List<Offset>): Path {
+    val path = Path()
+    if (points.isEmpty()) return path
+    path.moveTo(points.first().x, points.first().y)
+    for (i in 1 until points.size) {
+        path.lineTo(points[i].x, points[i].y)
+    }
+    return path
+}
+
+private fun DrawScope.drawPointAndChevronOnPolyline(
+    points: List<Offset>,
+    fraction: Float,
+    color: Color,
+    arrowSize: Float
+) {
+    if (points.size < 2 || !fraction.isFinite()) return
+    var totalLen = 0f
+    val segLens = FloatArray(points.size - 1)
+    for (i in 0 until points.size - 1) {
+        val len = hypot(points[i + 1].x - points[i].x, points[i + 1].y - points[i].y)
+        segLens[i] = len
+        totalLen += len
+    }
+    if (totalLen <= 0.5f) return
+
+    var remaining = fraction.coerceIn(0f, 1f) * totalLen
+    for (i in segLens.indices) {
+        val seg = segLens[i]
+        if (remaining <= seg || i == segLens.lastIndex) {
+            val localT = if (seg > 0.01f) (remaining / seg).coerceIn(0f, 1f) else 0f
+            val a = points[i]
+            val b = points[i + 1]
+            val px = a.x + (b.x - a.x) * localT
+            val py = a.y + (b.y - a.y) * localT
+            val angle = atan2((b.y - a.y).toDouble(), (b.x - a.x).toDouble())
+
+            // Glowing dot core
+            drawCircle(
+                color = color.copy(alpha = 0.45f),
+                radius = arrowSize * 1.45f,
+                center = Offset(px, py)
+            )
+            drawCircle(
+                color = Color.White.copy(alpha = 0.92f),
+                radius = arrowSize * 0.55f,
+                center = Offset(px, py)
+            )
+
+            // Crisp directional chevron pointing along travel direction
+            val backAngle1 = angle + 2.45
+            val backAngle2 = angle - 2.45
+            val p1 = Offset(
+                px + (cos(backAngle1) * arrowSize).toFloat(),
+                py + (sin(backAngle1) * arrowSize).toFloat()
+            )
+            val p2 = Offset(
+                px + (cos(backAngle2) * arrowSize).toFloat(),
+                py + (sin(backAngle2) * arrowSize).toFloat()
+            )
+            val chevron = Path().apply {
+                moveTo(p1.x, p1.y)
+                lineTo(px, py)
+                lineTo(p2.x, p2.y)
+            }
+            drawPath(
+                path = chevron,
+                color = Color.White.copy(alpha = 0.92f),
+                style = Stroke(width = 1.4.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+            )
+            return
+        }
+        remaining -= seg
+    }
+}
+
+private fun DrawScope.drawPolarityBadge(
+    center: Offset,
+    radius: Float,
+    isPositive: Boolean,
+    strokeColor: Color,
+    fillColor: Color
+) {
+    drawCircle(color = fillColor, radius = radius, center = center)
+    drawCircle(
+        color = strokeColor,
+        radius = radius,
+        center = center,
+        style = Stroke(width = 1.3.dp.toPx())
+    )
+    val arm = radius * 0.48f
+    drawLine(
+        color = strokeColor,
+        start = Offset(center.x - arm, center.y),
+        end = Offset(center.x + arm, center.y),
+        strokeWidth = 1.3.dp.toPx(),
+        cap = StrokeCap.Round
+    )
+    if (isPositive) {
+        drawLine(
+            color = strokeColor,
+            start = Offset(center.x, center.y - arm),
+            end = Offset(center.x, center.y + arm),
+            strokeWidth = 1.3.dp.toPx(),
+            cap = StrokeCap.Round
+        )
+    }
+}
+
+/**
+ * Central 3D-perspective GigaPower battery enclosure matching the supplied physical hardware design:
+ * - White beveled front casing with GigaPower® branding & prominent live SOC %
+ * - Black matte right-side enclosure with depth perspective & cable gland details
+ * - Metallic top carry handles (left & right)
+ * - Blue digital LCD display on the upper-right black front panel
+ * - Crisp vertical black ventilation slots on the lower-right front panel
+ * - Red positive (+) and black negative (−) side terminal lugs
+ * - Theme & state-reactive glowing floor ring underneath the battery
+ */
+@Composable
+private fun GigaPowerBatteryEnclosure(
+    socPercent: Int?,
+    operatingMode: LiveFlowOperatingMode,
+    hasFault: Boolean,
+    voltageV: Double?,
+    ringColor: Color,
+    isFlowAnimating: Boolean,
+    phaseProvider: () -> Float,
+    compact: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val p = LocalGigaPowerPalette.current
+    val isDark = p.isDark
+    val isOffline = operatingMode == LiveFlowOperatingMode.OFFLINE
+    val isStale = operatingMode == LiveFlowOperatingMode.STALE
+    val isCharging = operatingMode == LiveFlowOperatingMode.CHARGING
+    val isDischarging = operatingMode == LiveFlowOperatingMode.DISCHARGING
+    val hasValidSoc = socPercent != null
+
+    val socFillTarget = ((socPercent ?: 0) / 100f).coerceIn(0f, 1f)
+    val animatedFill by animateFloatAsState(
+        targetValue = socFillTarget,
+        animationSpec = tween(durationMillis = 550, easing = FastOutSlowInEasing),
+        label = "gigaBatterySocBar"
+    )
+
+    val socTextColor = when {
+        hasFault -> Color(0xFFB91C1C)
+        isOffline -> Color(0xFF475569)
+        isStale -> Color(0xFFB45309)
+        isCharging -> Color(0xFF065F46)
+        else -> Color(0xFF0F2B46)
+    }
+    val socBadgeBg = when {
+        hasFault -> Color(0xFFDC2626)
+        isOffline -> Color(0xFF64748B)
+        isStale -> Color(0xFFD97706)
+        isCharging -> Color(0xFF059669)
+        isDischarging -> Color(0xFF0284C7)
+        else -> Color(0xFF0F766E)
+    }
+    val lcdGlowColor = when {
+        hasFault -> Color(0xFFEF4444)
+        isOffline -> Color(0xFF334155)
+        isStale -> Color(0xFFF59E0B)
+        else -> Color(0xFF0EA5E9)
+    }
+
+    val socLabel = when {
+        hasFault -> "FAULT"
+        isOffline -> "OFFLINE"
+        isStale -> "STALE"
+        hasValidSoc -> "SOC"
+        else -> "WAIT"
+    }
+
+    BoxWithConstraints(
+        modifier = modifier.semantics {
+            contentDescription = "GigaPower battery enclosure, SOC ${socPercent?.let { "$it%" } ?: "unavailable"}, state $socLabel"
+        },
+        contentAlignment = Alignment.Center
+    ) {
+        val boxW = maxWidth
+        val boxH = maxHeight
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val w = size.width
+            val h = size.height
+            if (w <= 0f || h <= 0f) return@Canvas
+
+            val phase = if (isFlowAnimating) phaseProvider() else 0f
+            val pulse = if (isFlowAnimating) 0.85f + 0.15f * sin(phase * 2.0 * PI).toFloat() else 1f
+
+            // --- 1. Glowing concentric floor ring beneath the battery ---
+            val ringCenterY = h * 0.905f
+            val outerRingW = w * 0.96f
+            val outerRingH = h * 0.14f
+            drawOval(
+                brush = Brush.radialGradient(
+                    colors = listOf(
+                        ringColor.copy(alpha = (if (isDark) 0.36f else 0.24f) * pulse),
+                        ringColor.copy(alpha = (if (isDark) 0.14f else 0.08f) * pulse),
+                        Color.Transparent
+                    ),
+                    center = Offset(w * 0.49f, ringCenterY),
+                    radius = (outerRingW * 0.56f).coerceAtLeast(1f)
+                ),
+                topLeft = Offset((w - outerRingW) * 0.48f, ringCenterY - outerRingH * 0.65f),
+                size = Size(outerRingW, outerRingH * 1.3f)
+            )
+            // Crisp glowing ellipse rings
+            drawOval(
+                color = ringColor.copy(alpha = (if (isFlowAnimating) 0.72f else 0.38f) * pulse),
+                topLeft = Offset(w * 0.05f, ringCenterY - h * 0.052f),
+                size = Size(w * 0.90f, h * 0.105f),
+                style = Stroke(width = 1.9.dp.toPx())
+            )
+            drawOval(
+                color = ringColor.copy(alpha = (if (isFlowAnimating) 0.40f else 0.20f) * pulse),
+                topLeft = Offset(w * 0.14f, ringCenterY - h * 0.036f),
+                size = Size(w * 0.72f, h * 0.072f),
+                style = Stroke(width = 1.1.dp.toPx())
+            )
+
+            // --- 2. 3D enclosure geometry coordinates ---
+            val frontLeft = w * 0.10f
+            val frontTop = h * 0.145f
+            val frontRight = w * 0.72f
+            val frontBottom = h * 0.855f
+            val frontW = frontRight - frontLeft
+            val frontH = frontBottom - frontTop
+
+            val backRight = w * 0.90f
+            val backTopY = h * 0.108f
+            val backBottomY = h * 0.795f
+            val topBackLeft = w * 0.27f
+
+            // Grounded shadow beneath chassis
+            drawOval(
+                color = Color(0x55020617),
+                topLeft = Offset(frontLeft - w * 0.02f, frontBottom - h * 0.035f),
+                size = Size(backRight - frontLeft + w * 0.03f, h * 0.09f)
+            )
+
+            // --- 3. Metallic top carry handles (back-right & front-left) ---
+            val handleStroke = (w * 0.024f).coerceAtLeast(2.dp.toPx())
+            // Left handle
+            drawRoundRect(
+                color = Color(0xFF1F2937),
+                topLeft = Offset(frontLeft + frontW * 0.16f, frontTop - h * 0.042f),
+                size = Size(frontW * 0.28f, h * 0.052f),
+                cornerRadius = CornerRadius(3.dp.toPx(), 3.dp.toPx())
+            )
+            drawRoundRect(
+                brush = Brush.verticalGradient(listOf(Color(0xFFF1F5F9), Color(0xFF94A3B8))),
+                topLeft = Offset(frontLeft + frontW * 0.18f, frontTop - h * 0.038f),
+                size = Size(frontW * 0.24f, h * 0.018f),
+                cornerRadius = CornerRadius(2.dp.toPx(), 2.dp.toPx())
+            )
+            // Right handle
+            drawRoundRect(
+                color = Color(0xFF1F2937),
+                topLeft = Offset(frontRight - frontW * 0.26f, backTopY - h * 0.008f),
+                size = Size(frontW * 0.28f, h * 0.048f),
+                cornerRadius = CornerRadius(3.dp.toPx(), 3.dp.toPx())
+            )
+            drawRoundRect(
+                brush = Brush.verticalGradient(listOf(Color(0xFFF1F5F9), Color(0xFF94A3B8))),
+                topLeft = Offset(frontRight - frontW * 0.24f, backTopY - h * 0.004f),
+                size = Size(frontW * 0.24f, h * 0.017f),
+                cornerRadius = CornerRadius(2.dp.toPx(), 2.dp.toPx())
+            )
+
+            // --- 4. Top slanted lid (3D perspective dark-rimmed white cap) ---
+            val topLidPath = Path().apply {
+                moveTo(frontLeft, frontTop)
+                lineTo(topBackLeft, backTopY)
+                lineTo(backRight, backTopY)
+                lineTo(frontRight, frontTop)
+                close()
+            }
+            drawPath(
+                path = topLidPath,
+                brush = Brush.linearGradient(
+                    colors = listOf(Color(0xFF1E293B), Color(0xFF0F172A), Color(0xFF334155)),
+                    start = Offset(frontLeft, backTopY),
+                    end = Offset(backRight, frontTop)
+                )
+            )
+            drawPath(
+                path = topLidPath,
+                color = Color(0x8894A3B8),
+                style = Stroke(width = handleStroke * 0.3f)
+            )
+
+            // --- 5. Matte black right-side 3D enclosure panel ---
+            val sidePanelPath = Path().apply {
+                moveTo(frontRight, frontTop)
+                lineTo(backRight, backTopY)
+                lineTo(backRight, backBottomY)
+                lineTo(frontRight, frontBottom)
+                close()
+            }
+            drawPath(
+                path = sidePanelPath,
+                brush = Brush.linearGradient(
+                    colors = listOf(Color(0xFF27303C), Color(0xFF121821), Color(0xFF090D14)),
+                    start = Offset(frontRight, frontTop),
+                    end = Offset(backRight, backBottomY)
+                )
+            )
+            drawPath(
+                path = sidePanelPath,
+                color = Color(0x66475569),
+                style = Stroke(width = 1.dp.toPx())
+            )
+
+            // Small side indicator / breaker switch & green status dot on right enclosure
+            drawRect(
+                color = if (isOffline) Color(0xFF475569) else Color(0xFF22C55E),
+                topLeft = Offset(frontRight + (backRight - frontRight) * 0.25f, frontTop + frontH * 0.14f),
+                size = Size((backRight - frontRight) * 0.30f, frontH * 0.055f)
+            )
+            drawRect(
+                color = Color(0xFF020617),
+                topLeft = Offset(frontRight + (backRight - frontRight) * 0.25f, frontTop + frontH * 0.25f),
+                size = Size((backRight - frontRight) * 0.42f, frontH * 0.13f)
+            )
+
+            // Red Positive (+) side terminal lug
+            val lugX = frontRight + (backRight - frontRight) * 0.48f
+            val posLugY = frontTop + frontH * 0.56f
+            val negLugY = frontTop + frontH * 0.72f
+            val lugR = (w * 0.048f).coerceAtLeast(4.5.dp.toPx())
+            // Red terminal (+)
+            drawCircle(color = Color(0xFF7F1D1D), radius = lugR * 1.18f, center = Offset(lugX + 1.5f, posLugY + 1.5f))
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(Color(0xFFEF4444), Color(0xFFB91C1C)),
+                    center = Offset(lugX - lugR * 0.3f, posLugY - lugR * 0.3f),
+                    radius = lugR * 1.3f
+                ),
+                radius = lugR,
+                center = Offset(lugX, posLugY)
+            )
+            drawCircle(color = Color(0xFFFCA5A5), radius = lugR * 0.30f, center = Offset(lugX, posLugY))
+
+            // Black terminal (−)
+            drawCircle(color = Color(0xFF020617), radius = lugR * 1.18f, center = Offset(lugX + 1.5f, negLugY + 1.5f))
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(Color(0xFF475569), Color(0xFF0F172A)),
+                    center = Offset(lugX - lugR * 0.3f, negLugY - lugR * 0.3f),
+                    radius = lugR * 1.3f
+                ),
+                radius = lugR,
+                center = Offset(lugX, negLugY)
+            )
+            drawCircle(color = Color(0xFF94A3B8), radius = lugR * 0.30f, center = Offset(lugX, negLugY))
+
+            // --- 6. White Front Casing (signature GigaPower hardware look) ---
+            val frontCorner = CornerRadius(5.dp.toPx(), 5.dp.toPx())
+            drawRoundRect(
+                brush = Brush.verticalGradient(
+                    colors = listOf(
+                        Color(0xFFFFFFFF),
+                        Color(0xFFF1F5F9),
+                        Color(0xFFE2E8F0)
+                    ),
+                    startY = frontTop,
+                    endY = frontBottom
+                ),
+                topLeft = Offset(frontLeft, frontTop),
+                size = Size(frontW, frontH),
+                cornerRadius = frontCorner
+            )
+            // Subtle crisp border so white casing pops sharply on Arctic Light as well as dark themes
+            drawRoundRect(
+                color = if (isDark) Color(0x55FFFFFF) else Color(0xFF94A3B8),
+                topLeft = Offset(frontLeft, frontTop),
+                size = Size(frontW, frontH),
+                cornerRadius = frontCorner,
+                style = Stroke(width = 1.2.dp.toPx())
+            )
+
+            // --- 7. Right-side black fascia strip on front face (holds Blue LCD + Lower Vent Pattern) ---
+            val fasciaLeft = frontLeft + frontW * 0.62f
+            val fasciaW = frontW * 0.33f
+            val fasciaTop = frontTop + frontH * 0.055f
+            val fasciaH = frontH * 0.89f
+            drawRoundRect(
+                brush = Brush.verticalGradient(
+                    colors = listOf(Color(0xFF1F2937), Color(0xFF0F172A), Color(0xFF111827))
+                ),
+                topLeft = Offset(fasciaLeft, fasciaTop),
+                size = Size(fasciaW, fasciaH),
+                cornerRadius = CornerRadius(3.dp.toPx(), 3.dp.toPx())
+            )
+
+            // Blue Digital LCD Display at upper end of black fascia
+            val lcdPadX = fasciaW * 0.14f
+            val lcdLeft = fasciaLeft + lcdPadX
+            val lcdTop = fasciaTop + fasciaH * 0.06f
+            val lcdW = fasciaW - lcdPadX * 2f
+            val lcdH = fasciaH * 0.16f
+            // Soft screen glow
+            drawRoundRect(
+                color = lcdGlowColor.copy(alpha = if (isOffline) 0.08f else 0.30f),
+                topLeft = Offset(lcdLeft - 2.dp.toPx(), lcdTop - 2.dp.toPx()),
+                size = Size(lcdW + 4.dp.toPx(), lcdH + 4.dp.toPx()),
+                cornerRadius = CornerRadius(2.5.dp.toPx(), 2.5.dp.toPx())
+            )
+            drawRoundRect(
+                brush = Brush.verticalGradient(
+                    if (isOffline) {
+                        listOf(Color(0xFF1E293B), Color(0xFF0F172A))
+                    } else if (isStale) {
+                        listOf(Color(0xFF78350F), Color(0xFF451A03))
+                    } else if (hasFault) {
+                        listOf(Color(0xFF991B1B), Color(0xFF450A0A))
+                    } else {
+                        listOf(Color(0xFF0284C7), Color(0xFF1D4ED8))
+                    }
+                ),
+                topLeft = Offset(lcdLeft, lcdTop),
+                size = Size(lcdW, lcdH),
+                cornerRadius = CornerRadius(2.dp.toPx(), 2.dp.toPx())
+            )
+            // Tiny crisp LCD telemetry bars (driven by genuine SOC fill!)
+            val barCount = 4
+            val barGap = 1.4.dp.toPx()
+            val barW = ((lcdW - 5.dp.toPx() - barGap * (barCount - 1)) / barCount).coerceAtLeast(1f)
+            val litBars = if (hasValidSoc) (animatedFill * barCount).roundToInt().coerceIn(0, barCount) else 0
+            for (i in 0 until barCount) {
+                val bx = lcdLeft + 2.5.dp.toPx() + i * (barW + barGap)
+                val bh = lcdH * (0.28f + i * 0.08f)
+                val by = lcdTop + lcdH - 2.5.dp.toPx() - bh
+                drawRect(
+                    color = if (i < litBars && !isOffline) {
+                        Color(0xFFE0F2FE).copy(alpha = 0.92f)
+                    } else {
+                        Color(0x33FFFFFF)
+                    },
+                    topLeft = Offset(bx, by),
+                    size = Size(barW, bh)
+                )
+            }
+            // Tiny LCD voltage line indicator when voltage is finite
+            if (voltageV != null && !isOffline) {
+                drawLine(
+                    color = Color(0xCCBAE6FD),
+                    start = Offset(lcdLeft + 2.5.dp.toPx(), lcdTop + 3.2.dp.toPx()),
+                    end = Offset(lcdLeft + lcdW * 0.72f, lcdTop + 3.2.dp.toPx()),
+                    strokeWidth = 1.2.dp.toPx(),
+                    cap = StrokeCap.Round
+                )
+            }
+
+            // --- 8. Black Vertical-Bar Ventilation Pattern on lower front fascia ---
+            val ventStartY = fasciaTop + fasciaH * 0.56f
+            val ventEndY = fasciaTop + fasciaH * 0.95f
+            val ventAreaH = ventEndY - ventStartY
+            val slotCols = 7
+            val colStep = (fasciaW - 4.dp.toPx()) / slotCols
+            val slotW = (colStep * 0.44f).coerceAtLeast(1.1.dp.toPx())
+            for (c in 0 until slotCols) {
+                val sx = fasciaLeft + 2.dp.toPx() + c * colStep + (colStep - slotW) * 0.5f
+                val heightRatio = when (c % 3) {
+                    0 -> 0.88f
+                    1 -> 0.66f
+                    else -> 0.95f
+                }
+                val sh = ventAreaH * heightRatio
+                val sy = ventEndY - sh
+                drawRoundRect(
+                    color = Color(0xFF020617),
+                    topLeft = Offset(sx, sy),
+                    size = Size(slotW, sh),
+                    cornerRadius = CornerRadius(slotW * 0.5f, slotW * 0.5f)
+                )
+                drawRoundRect(
+                    color = Color(0x33475569),
+                    topLeft = Offset(sx, sy),
+                    size = Size(slotW * 0.45f, sh * 0.4f),
+                    cornerRadius = CornerRadius(slotW * 0.5f, slotW * 0.5f)
+                )
+            }
+
+            // Bottom subtle live SOC progress bar etched along the bottom white front bezel
+            val barLeft = frontLeft + frontW * 0.08f
+            val barTrackW = frontW * 0.48f
+            val barTrackH = 3.2.dp.toPx()
+            val barY = frontBottom - frontH * 0.09f
+            drawRoundRect(
+                color = Color(0xFFCBD5E1),
+                topLeft = Offset(barLeft, barY),
+                size = Size(barTrackW, barTrackH),
+                cornerRadius = CornerRadius(barTrackH * 0.5f, barTrackH * 0.5f)
+            )
+            if (hasValidSoc && animatedFill > 0.01f) {
+                drawRoundRect(
+                    color = socBadgeBg,
+                    topLeft = Offset(barLeft, barY),
+                    size = Size((barTrackW * animatedFill).coerceAtLeast(barTrackH), barTrackH),
+                    cornerRadius = CornerRadius(barTrackH * 0.5f, barTrackH * 0.5f)
+                )
+            }
+        }
+
+        // Crisp text overlays aligned proportionally inside the white front casing left zone
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(
+                    start = boxW * 0.11f,
+                    end = boxW * 0.51f,
+                    top = boxH * 0.17f,
+                    bottom = boxH * 0.22f
+                )
+        ) {
+            // GigaPower® branding at upper-left of white casing
+            Text(
+                text = "GigaPower®",
+                color = Color(0xFF0F172A),
+                fontWeight = FontWeight.ExtraBold,
+                fontSize = if (compact) 7.4.sp else 8.4.sp,
+                letterSpacing = (-0.3).sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 4.dp)
+            )
+
+            // Prominent live SOC readout + green/state SOC pill
+            Column(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .offset(y = 5.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                Text(
+                    text = socPercent?.let { "$it%" } ?: "--%",
+                    color = socTextColor,
+                    style = TextStyle(fontFeatureSettings = "tnum"),
+                    fontWeight = FontWeight.Black,
+                    fontSize = if (compact) 17.sp else 21.sp,
+                    maxLines = 1
+                )
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .background(socBadgeBg)
+                        .padding(horizontal = 5.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.5.dp)
+                ) {
+                    LeafGlyph(
+                        color = Color.White,
+                        modifier = Modifier.size(if (compact) 7.dp else 8.dp)
+                    )
+                    Text(
+                        text = socLabel,
+                        color = Color.White,
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = if (compact) 6.5.sp else 7.2.sp,
+                        letterSpacing = 0.3.sp,
+                        maxLines = 1
+                    )
+                }
             }
         }
     }
@@ -1808,20 +1914,176 @@ private fun LeafGlyph(
     modifier: Modifier = Modifier
 ) {
     Canvas(modifier = modifier) {
+        if (size.width <= 0f || size.height <= 0f) return@Canvas
         val w = size.width
         val h = size.height
         val leafPath = Path().apply {
-            moveTo(w * 0.18f, h * 0.84f)
-            cubicTo(w * 0.14f, h * 0.40f, w * 0.44f, h * 0.16f, w * 0.86f, h * 0.16f)
-            cubicTo(w * 0.86f, h * 0.56f, w * 0.62f, h * 0.86f, w * 0.18f, h * 0.84f)
+            moveTo(w * 0.16f, h * 0.86f)
+            cubicTo(w * 0.12f, h * 0.38f, w * 0.44f, h * 0.14f, w * 0.88f, h * 0.14f)
+            cubicTo(w * 0.88f, h * 0.56f, w * 0.62f, h * 0.88f, w * 0.16f, h * 0.86f)
             close()
         }
         drawPath(path = leafPath, color = color)
-        // Subtle stem vein line
+    }
+}
+
+/**
+ * Crisp power transmission tower + miniature solar panel icon for the Left (Charge) node.
+ */
+@Composable
+private fun GridSolarIllustration(
+    primaryColor: Color,
+    secondaryColor: Color,
+    sunColor: Color,
+    mutedColor: Color,
+    isDim: Boolean,
+    modifier: Modifier = Modifier
+) {
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        if (w <= 0f || h <= 0f) return@Canvas
+        val stroke = (w * 0.038f).coerceAtLeast(1.3.dp.toPx())
+        val towerColor = if (isDim) mutedColor.copy(alpha = 0.55f) else primaryColor
+        val panelColor = if (isDim) mutedColor.copy(alpha = 0.50f) else secondaryColor
+
+        // Transmission tower
+        val tx = w * 0.30f
+        val topY = h * 0.08f
+        val arm1Y = h * 0.24f
+        val arm2Y = h * 0.38f
+        val baseY = h * 0.62f
+        val baseHalf = w * 0.14f
+
+        drawLine(towerColor, Offset(tx, topY), Offset(tx - baseHalf, baseY), strokeWidth = stroke, cap = StrokeCap.Round)
+        drawLine(towerColor, Offset(tx, topY), Offset(tx + baseHalf, baseY), strokeWidth = stroke, cap = StrokeCap.Round)
+        drawLine(towerColor, Offset(tx - w * 0.20f, arm1Y), Offset(tx + w * 0.20f, arm1Y), strokeWidth = stroke, cap = StrokeCap.Round)
+        drawLine(towerColor, Offset(tx - w * 0.23f, arm2Y), Offset(tx + w * 0.23f, arm2Y), strokeWidth = stroke, cap = StrokeCap.Round)
+        drawLine(towerColor, Offset(tx - w * 0.09f, arm1Y), Offset(tx + w * 0.11f, arm2Y), strokeWidth = stroke * 0.7f)
+        drawLine(towerColor, Offset(tx + w * 0.09f, arm1Y), Offset(tx - w * 0.11f, arm2Y), strokeWidth = stroke * 0.7f)
+        drawLine(towerColor, Offset(tx - baseHalf * 0.78f, arm2Y + (baseY - arm2Y) * 0.45f), Offset(tx + baseHalf * 0.78f, baseY), strokeWidth = stroke * 0.65f)
+        drawLine(towerColor, Offset(tx + baseHalf * 0.78f, arm2Y + (baseY - arm2Y) * 0.45f), Offset(tx - baseHalf * 0.78f, baseY), strokeWidth = stroke * 0.65f)
+
+        // Small glowing sun accent
+        if (!isDim) {
+            drawCircle(
+                color = sunColor.copy(alpha = 0.26f),
+                radius = w * 0.13f,
+                center = Offset(w * 0.77f, h * 0.45f)
+            )
+        }
+        drawCircle(
+            color = if (isDim) mutedColor.copy(alpha = 0.4f) else sunColor,
+            radius = w * 0.08f,
+            center = Offset(w * 0.77f, h * 0.45f)
+        )
+
+        // Tilted miniature solar panel
+        val panelPath = Path().apply {
+            moveTo(w * 0.20f, h * 0.68f)
+            lineTo(w * 0.76f, h * 0.68f)
+            lineTo(w * 0.88f, h * 0.90f)
+            lineTo(w * 0.10f, h * 0.90f)
+            close()
+        }
+        drawPath(panelPath, color = panelColor.copy(alpha = 0.22f))
+        drawPath(panelPath, color = panelColor, style = Stroke(width = stroke * 0.85f, join = StrokeJoin.Round))
+        drawLine(panelColor, Offset(w * 0.15f, h * 0.79f), Offset(w * 0.82f, h * 0.79f), strokeWidth = stroke * 0.55f)
+        drawLine(panelColor, Offset(w * 0.39f, h * 0.68f), Offset(w * 0.35f, h * 0.90f), strokeWidth = stroke * 0.55f)
+        drawLine(panelColor, Offset(w * 0.58f, h * 0.68f), Offset(w * 0.62f, h * 0.90f), strokeWidth = stroke * 0.55f)
+    }
+}
+
+/**
+ * Crisp modern house illustration for the Right (Home Load / Discharge MOS) node.
+ */
+@Composable
+private fun HomeLoadHouseIllustration(
+    roofColor: Color,
+    wallColor: Color,
+    windowGlowColor: Color,
+    foliageColor: Color,
+    outlineColor: Color,
+    lightsOn: Boolean,
+    isDim: Boolean,
+    modifier: Modifier = Modifier
+) {
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        if (w <= 0f || h <= 0f) return@Canvas
+        val alpha = if (isDim) 0.45f else 1f
+
+        // Chimney
+        drawRect(
+            color = roofColor.copy(alpha = 0.75f * alpha),
+            topLeft = Offset(w * 0.64f, h * 0.20f),
+            size = Size(w * 0.10f, h * 0.18f)
+        )
+
+        // House walls
+        drawRoundRect(
+            color = wallColor.copy(alpha = alpha),
+            topLeft = Offset(w * 0.20f, h * 0.46f),
+            size = Size(w * 0.60f, h * 0.40f),
+            cornerRadius = CornerRadius(2.dp.toPx(), 2.dp.toPx())
+        )
+        drawRoundRect(
+            color = outlineColor.copy(alpha = 0.75f * alpha),
+            topLeft = Offset(w * 0.20f, h * 0.46f),
+            size = Size(w * 0.60f, h * 0.40f),
+            cornerRadius = CornerRadius(2.dp.toPx(), 2.dp.toPx()),
+            style = Stroke(width = 1.dp.toPx())
+        )
+
+        // Pitched roof
+        val roofPath = Path().apply {
+            moveTo(w * 0.11f, h * 0.49f)
+            lineTo(w * 0.50f, h * 0.16f)
+            lineTo(w * 0.89f, h * 0.49f)
+            close()
+        }
+        drawPath(roofPath, color = roofColor.copy(alpha = alpha))
+
+        // Front door
+        drawRoundRect(
+            color = outlineColor.copy(alpha = 0.85f * alpha),
+            topLeft = Offset(w * 0.43f, h * 0.63f),
+            size = Size(w * 0.14f, h * 0.23f),
+            cornerRadius = CornerRadius(2.dp.toPx(), 2.dp.toPx())
+        )
+
+        // Windows (warm glow ONLY when discharge MOS is enabled & online)
+        val winColor = if (lightsOn && !isDim) windowGlowColor else Color(0xFF64748B).copy(alpha = 0.45f)
+        drawRoundRect(
+            color = winColor,
+            topLeft = Offset(w * 0.27f, h * 0.55f),
+            size = Size(w * 0.12f, h * 0.12f),
+            cornerRadius = CornerRadius(1.5.dp.toPx(), 1.5.dp.toPx())
+        )
+        drawRoundRect(
+            color = winColor,
+            topLeft = Offset(w * 0.61f, h * 0.55f),
+            size = Size(w * 0.12f, h * 0.12f),
+            cornerRadius = CornerRadius(1.5.dp.toPx(), 1.5.dp.toPx())
+        )
+
+        // Subtle base bushes
+        drawCircle(
+            color = foliageColor.copy(alpha = 0.72f * alpha),
+            radius = w * 0.10f,
+            center = Offset(w * 0.17f, h * 0.80f)
+        )
+        drawCircle(
+            color = foliageColor.copy(alpha = 0.72f * alpha),
+            radius = w * 0.09f,
+            center = Offset(w * 0.83f, h * 0.81f)
+        )
+        // Ground hairline
         drawLine(
-            color = Color(0xAA052E16),
-            start = Offset(w * 0.22f, h * 0.80f),
-            end = Offset(w * 0.68f, h * 0.34f),
+            color = outlineColor.copy(alpha = 0.45f),
+            start = Offset(w * 0.08f, h * 0.87f),
+            end = Offset(w * 0.92f, h * 0.87f),
             strokeWidth = 1.2.dp.toPx(),
             cap = StrokeCap.Round
         )
@@ -1829,42 +2091,114 @@ private fun LeafGlyph(
 }
 
 @Composable
-private fun EnergyMetricCard(
+private fun OperatingStateBannerPill(
+    text: String,
     icon: ImageVector,
-    iconTint: Color,
+    accentColor: Color,
+    compact: Boolean
+) {
+    val p = LocalGigaPowerPalette.current
+    val isDark = p.isDark
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        // Left fading glowing hairline
+        Box(
+            modifier = Modifier
+                .weight(0.14f)
+                .height(2.dp)
+                .background(
+                    Brush.horizontalGradient(
+                        listOf(Color.Transparent, accentColor.copy(alpha = if (isDark) 0.75f else 0.55f))
+                    )
+                )
+        )
+
+        Row(
+            modifier = Modifier
+                .weight(1f, fill = false)
+                .clip(RoundedCornerShape(50))
+                .background(
+                    Brush.horizontalGradient(
+                        if (isDark) {
+                            listOf(
+                                p.surface,
+                                accentColor.copy(alpha = 0.16f),
+                                p.surface
+                            )
+                        } else {
+                            listOf(
+                                p.surface,
+                                accentColor.copy(alpha = 0.10f),
+                                p.surface
+                            )
+                        }
+                    )
+                )
+                .border(1.2.dp, accentColor.copy(alpha = 0.72f), RoundedCornerShape(50))
+                .padding(horizontal = if (compact) 10.dp else 14.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = accentColor,
+                modifier = Modifier.size(15.dp)
+            )
+            Text(
+                text = text,
+                color = p.textPrimary,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = if (compact) 10.sp else 11.5.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+
+        // Right fading glowing hairline
+        Box(
+            modifier = Modifier
+                .weight(0.14f)
+                .height(2.dp)
+                .background(
+                    Brush.horizontalGradient(
+                        listOf(accentColor.copy(alpha = if (isDark) 0.75f else 0.55f), Color.Transparent)
+                    )
+                )
+        )
+    }
+}
+
+@Composable
+private fun LiveMetricSparkCard(
+    icon: ImageVector,
     label: String,
     value: String,
+    accentColor: Color,
     valueColor: Color,
-    compact: Boolean,
+    series: List<Double>,
     modifier: Modifier = Modifier
 ) {
     val p = LocalGigaPowerPalette.current
     val isDark = p.isDark
-    val topBg = if (isDark) p.surface else Color(0xFFFBFEFF)
-    val bottomBg = if (isDark) p.inset else Color(0xFFECF6FE)
-    val borderColor = if (isDark) p.border else Color(0xFFBCDDF5)
 
     Column(
         modifier = modifier
-            .shadow(
-                elevation = if (isDark) 0.dp else 1.5.dp,
-                shape = RoundedCornerShape(16.dp),
-                ambientColor = if (isDark) Color.Transparent else Color(0x1E0284C7),
-                spotColor = if (isDark) Color.Transparent else Color(0x1E0284C7)
-            )
             .clip(RoundedCornerShape(16.dp))
             .background(
                 Brush.verticalGradient(
-                    colors = listOf(topBg, bottomBg)
+                    if (isDark) listOf(p.surface, p.inset)
+                    else listOf(p.surface, p.inset.copy(alpha = 0.60f))
                 )
             )
-            .border(1.2.dp, borderColor, RoundedCornerShape(16.dp))
-            .padding(
-                horizontal = if (compact) 7.dp else 10.dp,
-                vertical = if (compact) 9.dp else 11.dp
-            ),
+            .border(1.1.dp, p.border, RoundedCornerShape(16.dp))
+            .padding(top = 9.dp, bottom = 6.dp, start = 6.dp, end = 6.dp)
+            .semantics { contentDescription = "$label $value" },
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(5.dp)
+        verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -1872,26 +2206,180 @@ private fun EnergyMetricCard(
         ) {
             Icon(
                 imageVector = icon,
-                contentDescription = label,
-                tint = iconTint,
-                modifier = Modifier.size(if (compact) 14.dp else 16.dp)
+                contentDescription = null,
+                tint = accentColor,
+                modifier = Modifier.size(13.dp)
             )
             Text(
                 text = label,
                 color = p.textMuted,
                 fontWeight = FontWeight.Bold,
-                fontSize = if (compact) 9.sp else 10.5.sp,
+                fontSize = 9.sp,
                 letterSpacing = 0.4.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
         }
+
         Text(
             text = value,
             color = valueColor,
             style = TextStyle(fontFeatureSettings = "tnum"),
             fontWeight = FontWeight.ExtraBold,
-            fontSize = if (compact) 14.5.sp else 17.5.sp,
+            fontSize = 15.5.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+
+        // Lightweight genuine sparkline (renders flat dashed placeholder when < 2 real samples exist)
+        GenuineSparklineCanvas(
+            series = series,
+            lineColor = accentColor,
+            placeholderColor = p.border,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(22.dp)
+                .padding(horizontal = 2.dp)
+        )
+    }
+}
+
+@Composable
+private fun GenuineSparklineCanvas(
+    series: List<Double>,
+    lineColor: Color,
+    placeholderColor: Color,
+    modifier: Modifier = Modifier
+) {
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        if (w <= 0f || h <= 0f) return@Canvas
+
+        val finite = series.filter { it.isFinite() }
+        if (finite.size < 2) {
+            // Honest empty-history hairline (no fabricated sine waves!)
+            val midY = h * 0.65f
+            drawLine(
+                color = placeholderColor.copy(alpha = 0.65f),
+                start = Offset(0f, midY),
+                end = Offset(w, midY),
+                strokeWidth = 1.dp.toPx(),
+                cap = StrokeCap.Round,
+                pathEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 5f), 0f)
+            )
+            return@Canvas
+        }
+
+        val minVal = finite.minOrNull() ?: return@Canvas
+        val maxVal = finite.maxOrNull() ?: return@Canvas
+        val range = (maxVal - minVal)
+        val topPad = 2.dp.toPx()
+        val botPad = 2.dp.toPx()
+        val drawH = (h - topPad - botPad).coerceAtLeast(1f)
+        val stepX = w / (finite.size - 1).coerceAtLeast(1)
+
+        val linePath = Path()
+        val fillPath = Path()
+        var lastX = 0f
+        var lastY = h * 0.5f
+
+        for (i in finite.indices) {
+            val x = i * stepX
+            val normalized = if (range > 1e-6) {
+                ((finite[i] - minVal) / range).toFloat().coerceIn(0f, 1f)
+            } else {
+                0.5f
+            }
+            val y = topPad + drawH * (1f - normalized)
+            if (i == 0) {
+                linePath.moveTo(x, y)
+                fillPath.moveTo(x, h)
+                fillPath.lineTo(x, y)
+            } else {
+                linePath.lineTo(x, y)
+                fillPath.lineTo(x, y)
+            }
+            lastX = x
+            lastY = y
+        }
+
+        fillPath.lineTo(lastX, h)
+        fillPath.close()
+
+        drawPath(
+            path = fillPath,
+            brush = Brush.verticalGradient(
+                colors = listOf(lineColor.copy(alpha = 0.30f), Color.Transparent),
+                startY = topPad,
+                endY = h
+            )
+        )
+        drawPath(
+            path = linePath,
+            color = lineColor,
+            style = Stroke(width = 1.6.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+        )
+        drawCircle(
+            color = lineColor,
+            radius = 2.1.dp.toPx(),
+            center = Offset(lastX, lastY)
+        )
+    }
+}
+
+@Composable
+private fun MiniDiagItem(
+    label: String,
+    value: String,
+    valueColor: Color
+) {
+    val p = LocalGigaPowerPalette.current
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Text(
+            text = label,
+            color = p.textMuted,
+            fontSize = 8.8.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = 0.3.sp,
+            maxLines = 1
+        )
+        Text(
+            text = value,
+            color = valueColor,
+            style = TextStyle(fontFeatureSettings = "tnum"),
+            fontSize = 9.5.sp,
+            fontWeight = FontWeight.ExtraBold,
+            maxLines = 1
+        )
+    }
+}
+
+@Composable
+private fun LegendChip(
+    dotColor: Color,
+    label: String,
+    active: Boolean
+) {
+    val p = LocalGigaPowerPalette.current
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(if (active) 8.5.dp else 7.dp)
+                .clip(CircleShape)
+                .background(dotColor.copy(alpha = if (active) 1f else 0.55f))
+        )
+        Text(
+            text = label,
+            color = if (active) p.textPrimary else p.textMuted,
+            fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+            fontSize = 9.2.sp,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )

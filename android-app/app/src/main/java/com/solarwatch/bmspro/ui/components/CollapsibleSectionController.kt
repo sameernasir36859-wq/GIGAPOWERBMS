@@ -65,6 +65,7 @@ object AppSectionKeys {
     const val OVERVIEW_CLOCK = "overview.clock"
     const val OVERVIEW_LIVE_FLOW = "overview.live_energy_flow"
     const val OVERVIEW_CYCLE_COUNT = "overview.battery_cycle_count"
+    const val OVERVIEW_ESTIMATED_RUNTIME = "overview.estimated_battery_runtime"
     const val OVERVIEW_ALARM_STRIP = "overview.soc_alarm_strip"
     const val OVERVIEW_THERMAL = "overview.thermal_protection"
     const val OVERVIEW_LIVE_HEALTH = "overview.live_data_health"
@@ -75,6 +76,7 @@ object AppSectionKeys {
     val OVERVIEW_ALL = listOf(
         OVERVIEW_LIVE_FLOW,
         OVERVIEW_CYCLE_COUNT,
+        OVERVIEW_ESTIMATED_RUNTIME,
         OVERVIEW_ALARM_STRIP,
         OVERVIEW_THERMAL,
         OVERVIEW_LIVE_HEALTH,
