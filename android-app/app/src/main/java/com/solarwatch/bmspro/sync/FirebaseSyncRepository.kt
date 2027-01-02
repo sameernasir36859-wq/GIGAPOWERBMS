@@ -3409,7 +3409,7 @@ class FirebaseSyncRepository {
             mosfetTempC = frame.mosfetTempC,
             batteryTemp1C = frame.batteryTemp1C,
             batteryTemp2C = frame.batteryTemp2C?.takeIf { it.isFinite() },
-            cellDiffMv = frame.cellDiffMv,
+            cellDiffMv = frame.cellDiffMv.toDouble(),
             balancingCurrentA = frame.balancingCurrentA,
             chargeMosfetOn = frame.chargeMosfetOn,
             dischargeMosfetOn = frame.dischargeMosfetOn,
