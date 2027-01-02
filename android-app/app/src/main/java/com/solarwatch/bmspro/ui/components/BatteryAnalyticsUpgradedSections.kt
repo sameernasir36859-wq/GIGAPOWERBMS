@@ -453,7 +453,10 @@ private fun AnimatedSocRingGauge(
     stateLabel: String,
     modifier: Modifier = Modifier
 ) {
-    val targetFraction = ((socPercent ?: 0.0) / 100.0).toFloat().coerceIn(0f, 1f)
+    val safeSoc = socPercent?.takeIf { it.isFinite() }
+    val targetFraction = ((safeSoc ?: 0.0) / 100.0).toFloat().let {
+        if (it.isFinite()) it.coerceIn(0f, 1f) else 0f
+    }
     val animatedSweep by animateFloatAsState(
         targetValue = targetFraction * 270f,
         animationSpec = tween(durationMillis = 650, easing = FastOutSlowInEasing),
@@ -464,7 +467,9 @@ private fun AnimatedSocRingGauge(
         Canvas(modifier = Modifier.matchParentSize()) {
             val strokePx = 10.dp.toPx()
             val inset = strokePx / 2f + 3.dp.toPx()
-            val arcSize = Size(size.width - inset * 2f, size.height - inset * 2f)
+            val arcW = (size.width - inset * 2f).coerceAtLeast(1f)
+            val arcH = (size.height - inset * 2f).coerceAtLeast(1f)
+            val arcSize = Size(arcW, arcH)
             val topLeft = Offset(inset, inset)
 
             // Background track
@@ -478,7 +483,7 @@ private fun AnimatedSocRingGauge(
                 style = Stroke(width = strokePx, cap = StrokeCap.Round)
             )
             // Subtle outer glow arc
-            if (socPercent != null && animatedSweep > 0f) {
+            if (safeSoc != null && animatedSweep.isFinite() && animatedSweep > 0f) {
                 drawArc(
                     color = arcColor.copy(alpha = 0.22f),
                     startAngle = 135f,
@@ -501,7 +506,7 @@ private fun AnimatedSocRingGauge(
         }
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Text(
-                text = socPercent?.let { "${it.roundToInt()}%" } ?: "--",
+                text = safeSoc?.let { "${it.roundToInt()}%" } ?: "--",
                 color = textPrimary,
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.ExtraBold,
@@ -1241,12 +1246,14 @@ private fun InteractiveDualLineChart(
     val timeFmt = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
     val detailFmt = remember { SimpleDateFormat("MMM d HH:mm:ss", Locale.getDefault()) }
 
-    val rawMin = values.take(count).minOrNull() ?: 0.0
-    val rawMax = values.take(count).maxOrNull() ?: 1.0
+    val finiteValues = values.take(count).filter { it.isFinite() }
+    val rawMin = finiteValues.minOrNull() ?: 0.0
+    val rawMax = finiteValues.maxOrNull() ?: 1.0
     val chartMin = if (showZeroLine) min(0.0, rawMin) else rawMin
     val chartMax = if (showZeroLine) max(0.0, rawMax) else rawMax
-    val span = (chartMax - chartMin).let { if (it < 0.01) 1.0 else it * 1.12 }
-    val padMin = chartMin - (span - (chartMax - chartMin)) * 0.5
+    val rawSpan = (chartMax - chartMin).let { if (!it.isFinite() || it < 0.0) 0.0 else it }
+    val span = if (rawSpan < 0.01) 1.0 else rawSpan * 1.12
+    val padMin = chartMin - (span - rawSpan) * 0.5
     val padMax = padMin + span
 
     Column(
@@ -1279,7 +1286,8 @@ private fun InteractiveDualLineChart(
         val sel = selectedIndex?.coerceIn(0, count - 1)
         if (sel != null) {
             val v = values[sel]
-            val tColor = if (showZeroLine && v < -0.01) negativeColor else positiveColor
+            val isFiniteV = v.isFinite()
+            val tColor = if (showZeroLine && isFiniteV && v < -0.01) negativeColor else positiveColor
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1297,8 +1305,10 @@ private fun InteractiveDualLineChart(
                     fontSize = 9.sp
                 )
                 Text(
-                    text = String.format(Locale.US, "%." + decimals + "f %s", v, unit) +
-                        if (showZeroLine) (if (v > 0.05) " · CHG" else if (v < -0.05) " · DSG" else " · IDLE") else "",
+                    text = if (isFiniteV) {
+                        String.format(Locale.US, "%." + decimals + "f %s", v, unit) +
+                            if (showZeroLine) (if (v > 0.05) " · CHG" else if (v < -0.05) " · DSG" else " · IDLE") else ""
+                    } else "-- $unit",
                     color = tColor,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.Bold,
@@ -1314,25 +1324,32 @@ private fun InteractiveDualLineChart(
                     .height(118.dp)
                     .pointerInput(count) {
                         detectTapGestures { offset ->
-                            val frac = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
-                            selectedIndex = (frac * (count - 1)).roundToInt().coerceIn(0, count - 1)
+                            if (size.width <= 0 || count <= 1) return@detectTapGestures
+                            val frac = (offset.x / size.width.toFloat())
+                            if (!frac.isFinite()) return@detectTapGestures
+                            selectedIndex = (frac.coerceIn(0f, 1f) * (count - 1)).roundToInt().coerceIn(0, count - 1)
                         }
                     }
                     .pointerInput(count) {
                         detectHorizontalDragGestures { change, _ ->
-                            val frac = (change.position.x / size.width.toFloat()).coerceIn(0f, 1f)
-                            selectedIndex = (frac * (count - 1)).roundToInt().coerceIn(0, count - 1)
+                            if (size.width <= 0 || count <= 1) return@detectHorizontalDragGestures
+                            val frac = (change.position.x / size.width.toFloat())
+                            if (!frac.isFinite()) return@detectHorizontalDragGestures
+                            selectedIndex = (frac.coerceIn(0f, 1f) * (count - 1)).roundToInt().coerceIn(0, count - 1)
                         }
                     }
             ) {
                 val topPad = 8.dp.toPx()
                 val bottomPad = 8.dp.toPx()
                 val plotH = (size.height - topPad - bottomPad).coerceAtLeast(10f)
+                val denom = (padMax - padMin).takeIf { it.isFinite() && it > 0.0 } ?: 1.0
                 fun yFor(v: Double): Float {
-                    val norm = ((v - padMin) / (padMax - padMin)).toFloat().coerceIn(0f, 1f)
-                    return size.height - bottomPad - norm * plotH
+                    if (!v.isFinite()) return size.height - bottomPad
+                    val norm = ((v - padMin) / denom).toFloat()
+                    val clamped = if (norm.isFinite()) norm.coerceIn(0f, 1f) else 0f
+                    return (size.height - bottomPad - clamped * plotH).coerceIn(topPad, size.height - bottomPad)
                 }
-                fun xFor(idx: Int): Float = (idx.toFloat() / (count - 1).toFloat()) * size.width
+                fun xFor(idx: Int): Float = if (count <= 1) 0f else (idx.toFloat() / (count - 1).toFloat()) * size.width
 
                 // Subtle horizontal grid lines
                 val dash = PathEffect.dashPathEffect(floatArrayOf(6f, 6f), 0f)
@@ -1362,11 +1379,14 @@ private fun InteractiveDualLineChart(
                 // Draw segments colored by sign (and broken across communication gaps)
                 for (i in 1 until count) {
                     if (breaks.getOrNull(i) == true) continue
+                    val v1 = values[i - 1]
+                    val v2 = values[i]
+                    if (!v1.isFinite() || !v2.isFinite()) continue
                     val x1 = xFor(i - 1)
-                    val y1 = yFor(values[i - 1])
+                    val y1 = yFor(v1)
                     val x2 = xFor(i)
-                    val y2 = yFor(values[i])
-                    val segColor = if (showZeroLine && ((values[i - 1] + values[i]) / 2.0) < 0.0) {
+                    val y2 = yFor(v2)
+                    val segColor = if (showZeroLine && ((v1 + v2) / 2.0) < 0.0) {
                         negativeColor
                     } else {
                         positiveColor
@@ -1381,38 +1401,47 @@ private fun InteractiveDualLineChart(
                 }
 
                 // Soft fill for single-sign charts (e.g. Voltage), split at communication gaps
-                if (!showZeroLine) {
+                if (!showZeroLine && finiteValues.size >= 2) {
                     val fillPath = Path()
-                    var segStart = 0
+                    var segOpen = false
+                    var lastDrawnX = 0f
                     for (i in 0 until count) {
-                        val isBreak = i > 0 && breaks.getOrNull(i) == true
-                        val x = xFor(i)
-                        val y = yFor(values[i])
-                        if (i == 0 || isBreak) {
-                            if (i > segStart) {
-                                fillPath.lineTo(xFor(i - 1), size.height - bottomPad)
+                        val v = values[i]
+                        val isBreak = (i > 0 && breaks.getOrNull(i) == true) || !v.isFinite()
+                        if (isBreak) {
+                            if (segOpen) {
+                                fillPath.lineTo(lastDrawnX, size.height - bottomPad)
                                 fillPath.close()
+                                segOpen = false
                             }
+                            if (!v.isFinite()) continue
+                        }
+                        val x = xFor(i)
+                        val y = yFor(v)
+                        if (!segOpen) {
                             fillPath.moveTo(x, size.height - bottomPad)
                             fillPath.lineTo(x, y)
-                            segStart = i
+                            segOpen = true
                         } else {
                             fillPath.lineTo(x, y)
                         }
+                        lastDrawnX = x
                     }
-                    fillPath.lineTo(xFor(count - 1), size.height - bottomPad)
-                    fillPath.close()
-                    drawPath(
-                        path = fillPath,
-                        brush = Brush.verticalGradient(
-                            listOf(positiveColor.copy(alpha = 0.24f), Color.Transparent)
+                    if (segOpen) {
+                        fillPath.lineTo(lastDrawnX, size.height - bottomPad)
+                        fillPath.close()
+                        drawPath(
+                            path = fillPath,
+                            brush = Brush.verticalGradient(
+                                listOf(positiveColor.copy(alpha = 0.24f), Color.Transparent)
+                            )
                         )
-                    )
+                    }
                 }
 
                 // Selection crosshair + marker
                 val selIdx = selectedIndex?.coerceIn(0, count - 1)
-                if (selIdx != null) {
+                if (selIdx != null && values[selIdx].isFinite()) {
                     val sx = xFor(selIdx)
                     val sy = yFor(values[selIdx])
                     val mc = if (showZeroLine && values[selIdx] < 0.0) negativeColor else positiveColor
@@ -1450,7 +1479,14 @@ private fun DailyEnergyTrendChart(
     buckets: List<DailyEnergyBucket>,
     p: GigaPowerPalette
 ) {
-    val maxWh = max(1.0, buckets.maxOfOrNull { max(it.chargeWh, it.dischargeWh) } ?: 1.0)
+    val maxWh = max(
+        1.0,
+        buckets.mapNotNull { b ->
+            val c = b.chargeWh.takeIf { it.isFinite() } ?: 0.0
+            val d = b.dischargeWh.takeIf { it.isFinite() } ?: 0.0
+            max(c, d)
+        }.maxOrNull() ?: 1.0
+    )
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -1472,14 +1508,20 @@ private fun DailyEnergyTrendChart(
             }
         }
         Canvas(modifier = Modifier.fillMaxWidth().height(92.dp)) {
+            if (size.width <= 0f || size.height <= 0f || buckets.isEmpty()) return@Canvas
+            val maxBarH = (size.height - 6.dp.toPx()).coerceAtLeast(1f)
             val slotW = size.width / max(1, buckets.size)
             val barW = (slotW * 0.30f).coerceIn(5.dp.toPx(), 18.dp.toPx())
             buckets.forEachIndexed { idx, b ->
                 val cx = slotW * idx + slotW * 0.5f
-                val chgH = ((b.chargeWh / maxWh) * (size.height - 6.dp.toPx())).toFloat()
-                    .coerceAtLeast(if (b.chargeWh > 0.0) 3.dp.toPx() else 0f)
-                val dsgH = ((b.dischargeWh / maxWh) * (size.height - 6.dp.toPx())).toFloat()
-                    .coerceAtLeast(if (b.dischargeWh > 0.0) 3.dp.toPx() else 0f)
+                val chg = b.chargeWh.takeIf { it.isFinite() && it > 0.0 } ?: 0.0
+                val dsg = b.dischargeWh.takeIf { it.isFinite() && it > 0.0 } ?: 0.0
+                val chgH = ((chg / maxWh) * maxBarH).toFloat().let {
+                    if (it.isFinite()) it.coerceIn(if (chg > 0.0) 3.dp.toPx() else 0f, size.height) else 0f
+                }
+                val dsgH = ((dsg / maxWh) * maxBarH).toFloat().let {
+                    if (it.isFinite()) it.coerceIn(if (dsg > 0.0) 3.dp.toPx() else 0f, size.height) else 0f
+                }
                 if (chgH > 0f) {
                     drawRoundRect(
                         color = p.positive,
@@ -1840,9 +1882,9 @@ private fun CapacityCompositionPanel(
     intel: SocCapacityIntelligence,
     p: GigaPowerPalette
 ) {
-    val cap = intel.configuredCapacityAh ?: 0.0
-    val rem = intel.remainingCapacityAh ?: 0.0
-    val res = intel.reserveCapacityAh ?: 0.0
+    val cap = intel.configuredCapacityAh?.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
+    val rem = intel.remainingCapacityAh?.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
+    val res = intel.reserveCapacityAh?.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
     val usable = (rem - res).coerceAtLeast(0.0)
     val clampedRes = min(rem, res)
     val used = (cap - rem).coerceAtLeast(0.0)
@@ -1864,10 +1906,15 @@ private fun CapacityCompositionPanel(
 
         // Stacked visual bar
         Canvas(modifier = Modifier.fillMaxWidth().height(16.dp).clip(RoundedCornerShape(8.dp))) {
+            if (size.width <= 0f || size.height <= 0f) return@Canvas
             drawRect(color = p.border.copy(alpha = 0.55f), size = size)
             if (cap > 0.0 || rem > 0.0) {
-                val resW = ((clampedRes / total) * size.width).toFloat()
-                val usableW = ((usable / total) * size.width).toFloat()
+                val resW = ((clampedRes / total) * size.width).toFloat().let {
+                    if (it.isFinite()) it.coerceIn(0f, size.width) else 0f
+                }
+                val usableW = ((usable / total) * size.width).toFloat().let {
+                    if (it.isFinite()) it.coerceIn(0f, (size.width - resW).coerceAtLeast(0f)) else 0f
+                }
                 if (resW > 0f) {
                     drawRect(color = p.warning, topLeft = Offset.Zero, size = Size(resW, size.height))
                 }
@@ -1919,7 +1966,8 @@ private fun InteractiveSmoothSocChart(
             Text("SOC History (0–100%)", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 11.5.sp)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 LegendChip("SOC %", p.positive)
-                LegendChip("Reserve ${lowSocThresholdPercent.roundToInt()}%", p.warning)
+                val safeReserveLabel = lowSocThresholdPercent.takeIf { it.isFinite() }?.roundToInt() ?: 20
+                LegendChip("Reserve $safeReserveLabel%", p.warning)
             }
         }
 
@@ -1936,7 +1984,8 @@ private fun InteractiveSmoothSocChart(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Text(detailFmt.format(Date(pt.timestampMs)), color = p.textMuted, fontFamily = FontFamily.Monospace, fontSize = 9.sp)
-                Text("${pt.socPercent.roundToInt()}% SOC", color = p.positive, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, fontSize = 9.5.sp)
+                val socText = pt.socPercent.takeIf { it.isFinite() }?.let { "${it.roundToInt()}% SOC" } ?: "--"
+                Text(socText, color = p.positive, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, fontSize = 9.5.sp)
             }
         }
 
@@ -1946,22 +1995,30 @@ private fun InteractiveSmoothSocChart(
                 .height(116.dp)
                 .pointerInput(points.size) {
                     detectTapGestures { offset ->
-                        val frac = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
-                        selectedIdx = (frac * (points.size - 1)).roundToInt().coerceIn(0, points.lastIndex)
+                        if (size.width <= 0 || points.size <= 1) return@detectTapGestures
+                        val frac = (offset.x / size.width.toFloat())
+                        if (!frac.isFinite()) return@detectTapGestures
+                        selectedIdx = (frac.coerceIn(0f, 1f) * (points.size - 1)).roundToInt().coerceIn(0, points.lastIndex)
                     }
                 }
                 .pointerInput(points.size) {
                     detectHorizontalDragGestures { change, _ ->
-                        val frac = (change.position.x / size.width.toFloat()).coerceIn(0f, 1f)
-                        selectedIdx = (frac * (points.size - 1)).roundToInt().coerceIn(0, points.lastIndex)
+                        if (size.width <= 0 || points.size <= 1) return@detectHorizontalDragGestures
+                        val frac = (change.position.x / size.width.toFloat())
+                        if (!frac.isFinite()) return@detectHorizontalDragGestures
+                        selectedIdx = (frac.coerceIn(0f, 1f) * (points.size - 1)).roundToInt().coerceIn(0, points.lastIndex)
                     }
                 }
         ) {
+            if (size.width <= 0f || size.height <= 0f || points.size < 2) return@Canvas
             val topPad = 8.dp.toPx()
             val bottomPad = 8.dp.toPx()
             val plotH = (size.height - topPad - bottomPad).coerceAtLeast(10f)
             fun xFor(idx: Int): Float = (idx.toFloat() / max(1, points.size - 1).toFloat()) * size.width
-            fun yFor(soc: Double): Float = size.height - bottomPad - ((soc.coerceIn(0.0, 100.0) / 100.0).toFloat() * plotH)
+            fun yFor(soc: Double): Float {
+                val safe = if (soc.isFinite()) soc.coerceIn(0.0, 100.0) else 0.0
+                return (size.height - bottomPad - ((safe / 100.0).toFloat() * plotH)).coerceIn(topPad, size.height - bottomPad)
+            }
 
             // Reserve dashed line
             val ry = yFor(lowSocThresholdPercent)
@@ -1976,43 +2033,52 @@ private fun InteractiveSmoothSocChart(
             // Smooth cubic Bezier path split cleanly at communication gaps
             val linePath = Path()
             val fillPath = Path()
-            var segStart = 0
+            var segOpen = false
+            var lastX = 0f
+            var lastY = 0f
             for (i in points.indices) {
-                val isBreak = i > 0 && points[i].breakBefore
-                val x = xFor(i)
-                val y = yFor(points[i].socPercent)
-                if (i == 0 || isBreak) {
-                    if (i > segStart) {
-                        fillPath.lineTo(xFor(i - 1), size.height - bottomPad)
+                val soc = points[i].socPercent
+                val isBreak = (i > 0 && points[i].breakBefore) || !soc.isFinite()
+                if (isBreak) {
+                    if (segOpen) {
+                        fillPath.lineTo(lastX, size.height - bottomPad)
                         fillPath.close()
+                        segOpen = false
                     }
+                    if (!soc.isFinite()) continue
+                }
+                val x = xFor(i)
+                val y = yFor(soc)
+                if (!segOpen) {
                     linePath.moveTo(x, y)
                     fillPath.moveTo(x, size.height - bottomPad)
                     fillPath.lineTo(x, y)
-                    segStart = i
+                    segOpen = true
                 } else {
-                    val prevX = xFor(i - 1)
-                    val prevY = yFor(points[i - 1].socPercent)
-                    val cx = (prevX + x) / 2f
-                    linePath.cubicTo(cx, prevY, cx, y, x, y)
-                    fillPath.cubicTo(cx, prevY, cx, y, x, y)
+                    val cx = (lastX + x) / 2f
+                    linePath.cubicTo(cx, lastY, cx, y, x, y)
+                    fillPath.cubicTo(cx, lastY, cx, y, x, y)
                 }
+                lastX = x
+                lastY = y
             }
-            fillPath.lineTo(xFor(points.lastIndex), size.height - bottomPad)
-            fillPath.close()
+            if (segOpen) {
+                fillPath.lineTo(lastX, size.height - bottomPad)
+                fillPath.close()
 
-            drawPath(
-                path = fillPath,
-                brush = Brush.verticalGradient(listOf(p.positive.copy(alpha = 0.25f), Color.Transparent))
-            )
-            drawPath(
-                path = linePath,
-                color = p.positive,
-                style = Stroke(width = 2.4.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
-            )
+                drawPath(
+                    path = fillPath,
+                    brush = Brush.verticalGradient(listOf(p.positive.copy(alpha = 0.25f), Color.Transparent))
+                )
+                drawPath(
+                    path = linePath,
+                    color = p.positive,
+                    style = Stroke(width = 2.4.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+                )
+            }
 
             val active = selectedIdx?.coerceIn(0, points.lastIndex)
-            if (active != null) {
+            if (active != null && points[active].socPercent.isFinite()) {
                 val sx = xFor(active)
                 val sy = yFor(points[active].socPercent)
                 drawLine(color = p.textMuted.copy(alpha = 0.6f), start = Offset(sx, 0f), end = Offset(sx, size.height), strokeWidth = 1.dp.toPx())

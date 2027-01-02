@@ -41,6 +41,7 @@ import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Router
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.VolumeUp
@@ -124,7 +125,6 @@ import com.solarwatch.bmspro.ui.components.CellMatrixGridCard
 import com.solarwatch.bmspro.ui.components.CollapsibleSectionCard
 import com.solarwatch.bmspro.ui.components.ConfigCommandCenterSection
 import com.solarwatch.bmspro.ui.components.DataHealthLevel
-import com.solarwatch.bmspro.ui.components.DigitalClockCard
 import com.solarwatch.bmspro.ui.components.EnergyAnalyticsSuite
 import com.solarwatch.bmspro.ui.components.FirebaseUsagePanel
 import com.solarwatch.bmspro.ui.components.LiveDataHealthCard
@@ -140,7 +140,6 @@ import com.solarwatch.bmspro.ui.components.UpdateAvailableBanner
 import com.solarwatch.bmspro.ui.components.UpdateCenterCard
 import com.solarwatch.bmspro.update.AppUpdateCoordinator
 import com.solarwatch.bmspro.update.UpdateCheckStatus
-import com.solarwatch.bmspro.ui.theme.ClockPreferences
 import com.solarwatch.bmspro.ui.theme.GigaPowerThemeId
 import com.solarwatch.bmspro.ui.theme.GigaPowerThemes
 import com.solarwatch.bmspro.ui.theme.GraphPreferences
@@ -210,7 +209,6 @@ fun SolarWatchDashboardRoot(
 
     val uiPrefs = remember(context) { UiPreferencesRepository(context) }
     var activeThemeId by remember { mutableStateOf(uiPrefs.loadThemeId()) }
-    var clockConfig by remember { mutableStateOf(uiPrefs.loadClockPreferences()) }
     var graphConfig by remember { mutableStateOf(uiPrefs.loadGraphPreferences()) }
     val navController = remember(context) {
         NavigationLayoutController(NavigationPreferencesRepository(context))
@@ -560,7 +558,6 @@ fun SolarWatchDashboardRoot(
                                     DashboardTabContent(
                                         snap = snap,
                                         serverNowMs = serverNowMs,
-                                        clockConfig = clockConfig,
                                         graphConfig = graphConfig,
                                         alarmConfig = alarmConfig,
                                         alarmState = alarmState,
@@ -570,27 +567,7 @@ fun SolarWatchDashboardRoot(
                                             graphConfig = next
                                             uiPrefs.saveGraphPreferences(next)
                                         },
-                                        onSignIn = {
-                                            scope.launch {
-                                                remoteRepo.setAuthBusy(true)
-                                                when (val res = GoogleSignInHelper.signInWithGoogle(context)) {
-                                                    is GoogleSignInResult.Success -> remoteRepo.setAuthBusy(false)
-                                                    is GoogleSignInResult.Cancelled -> remoteRepo.setAuthBusy(false)
-                                                    is GoogleSignInResult.Error -> remoteRepo.setAuthBusy(false, res.message)
-                                                }
-                                            }
-                                        },
-                                        onSignOut = {
-                                            scope.launch {
-                                                remoteRepo.setAuthBusy(true)
-                                                GoogleSignInHelper.signOut(context)
-                                                remoteRepo.setAuthBusy(false)
-                                            }
-                                        },
-                                        onRefreshAuth = { remoteRepo.refreshAuthVerification() },
-                                        onRefreshDevices = { remoteRepo.refreshDiscoveryAndHistory() },
                                         onRefreshHistory = { remoteRepo.loadHistoryNow() },
-                                        onSelectDevice = { id, name -> remoteRepo.selectGatewayDevice(id, name) },
                                         onOpenAlarmSettings = { activeSectionId = DashboardSectionId.ALARMS },
                                         onTestAlarm = {
                                             alarmManager.startTestAlarmSound(
@@ -692,22 +669,17 @@ fun SolarWatchDashboardRoot(
                                     )
                                     CollapsibleSectionCard(
                                         sectionKey = AppSectionKeys.CONFIG_THEME_CLOCK,
-                                        title = "Appearance & Digital Clock",
-                                        summary = "Theme: ${activeThemeId.displayName} · Clock: ${if (clockConfig.enabled) "ON" else "OFF"}",
+                                        title = "Appearance & Theme",
+                                        summary = "Theme: ${activeThemeId.displayName}",
                                         badgeText = "UI",
                                         badgeColor = palette.accent2,
                                         contentPadding = 10.dp
                                     ) {
                                         ThemeSettingsCard(
                                             activeThemeId = activeThemeId,
-                                            clockConfig = clockConfig,
                                             onSelectTheme = { next ->
                                                 activeThemeId = next
                                                 uiPrefs.saveThemeId(next)
-                                            },
-                                            onUpdateClock = { next ->
-                                                clockConfig = next
-                                                uiPrefs.saveClockPreferences(next)
                                             }
                                         )
                                     }
@@ -745,14 +717,9 @@ fun SolarWatchDashboardRoot(
                                         snap = snap,
                                         serverNowMs = serverNowMs,
                                         activeThemeId = activeThemeId,
-                                        clockConfig = clockConfig,
                                         onSelectTheme = { next ->
                                             activeThemeId = next
                                             uiPrefs.saveThemeId(next)
-                                        },
-                                        onUpdateClock = { next ->
-                                            clockConfig = next
-                                            uiPrefs.saveClockPreferences(next)
                                         },
                                         onRefreshGateway = { remoteRepo.refreshDiscoveryAndHistory() }
                                     )
@@ -995,19 +962,13 @@ private fun ActiveAlarmBanner(
 private fun DashboardTabContent(
     snap: RemoteDashboardSnapshot,
     serverNowMs: Long,
-    clockConfig: ClockPreferences,
     graphConfig: GraphPreferences,
     alarmConfig: LowBatteryAlarmConfig,
     alarmState: LowBatteryAlarmState,
     alarmPlayback: AlarmPlaybackState,
     selectedSoundTitle: String,
     onUpdateGraph: (GraphPreferences) -> Unit,
-    onSignIn: () -> Unit,
-    onSignOut: () -> Unit,
-    onRefreshAuth: () -> Unit,
-    onRefreshDevices: () -> Unit,
     onRefreshHistory: () -> Unit,
-    onSelectDevice: (String, String?) -> Unit,
     onOpenAlarmSettings: () -> Unit,
     onTestAlarm: () -> Unit,
     onStopAlarm: () -> Unit
@@ -1023,57 +984,7 @@ private fun DashboardTabContent(
     val hasFault = (telemetry?.alarmCount ?: 0) > 0
     val cycleDisplay = snap.cycleDisplay(serverNowMs)
 
-    // 1. Account & Remote Gateway Selector (Zero Bluetooth controls)
-    val gatewayError = listOfNotNull(
-        snap.auth.error?.takeIf { it.isNotBlank() },
-        snap.lastError?.takeIf { it.isNotBlank() }
-    ).firstOrNull()
-    val gatewayAlertText = when {
-        !snap.auth.signedIn -> "Sign in with Google required to connect to your BMS gateway."
-        !snap.auth.emailVerified -> "Email verification required by Firebase security rules."
-        !gw.isOnline -> "Gateway offline (${gw.label}) — waiting for heartbeat."
-        gatewayError != null -> gatewayError
-        else -> null
-    }
-    CollapsibleSectionCard(
-        sectionKey = AppSectionKeys.OVERVIEW_GATEWAY_LINK,
-        title = "Account & Gateway Link",
-        summary = "${gw.label} · ${snap.selectedDeviceId ?: "No device"}",
-        badgeText = if (gw.isOnline) "ONLINE" else "OFFLINE",
-        badgeColor = if (gw.isOnline) p.positive else p.warning,
-        borderColor = if (gatewayAlertText != null) p.warning.copy(alpha = 0.55f) else p.border,
-        contentPadding = 10.dp,
-        persistentAlertContent = if (gatewayAlertText != null) {
-            {
-                PersistentSectionAlert(
-                    text = gatewayAlertText,
-                    accentColor = if (!snap.auth.signedIn || !gw.isOnline) p.warning else p.danger
-                )
-            }
-        } else null
-    ) {
-        RemoteGatewayConnectionCard(
-            snap = snap,
-            serverNowMs = serverNowMs,
-            onSignIn = onSignIn,
-            onSignOut = onSignOut,
-            onRefreshAuth = onRefreshAuth,
-            onRefreshDevices = onRefreshDevices,
-            onSelectDevice = onSelectDevice
-        )
-    }
-
-    // 2. Digital Clock Widget
-    CollapsibleSectionCard(
-        sectionKey = AppSectionKeys.OVERVIEW_CLOCK,
-        title = "Digital Clock",
-        summary = if (clockConfig.enabled) "Active · ${clockConfig.format.label}" else "Hidden in preferences",
-        contentPadding = 10.dp
-    ) {
-        DigitalClockCard(config = clockConfig, nowWallMs = serverNowMs)
-    }
-
-    // 3. Premium Live Energy Flow & Animated Battery Hero Centerpiece
+    // 1. Live Energy Flow & Animated Battery Hero Centerpiece
     val flowSummary = buildString {
         append(socInt?.let { "$it% SOC" } ?: "SOC --")
         telemetry?.packVoltageV?.takeIf { it.isFinite() }?.let {
@@ -1117,6 +1028,42 @@ private fun DashboardTabContent(
             cycleDisplay = cycleDisplay,
             serverNowMs = serverNowMs
         )
+    }
+
+    // 2. Physical JK BMS Battery Cycle Count (directly beneath Live Energy Flow)
+    val cycleAccent = when (cycleDisplay.statusKind) {
+        BatteryCycleStatusKind.ACTUAL_LIVE -> p.positive
+        BatteryCycleStatusKind.LAST_KNOWN -> p.accent
+        BatteryCycleStatusKind.COMMUNICATION_FAILURE -> p.danger
+        BatteryCycleStatusKind.UNAVAILABLE -> p.textMuted
+    }
+    val cycleBadgeText = when (cycleDisplay.statusKind) {
+        BatteryCycleStatusKind.ACTUAL_LIVE -> "BMS LIVE"
+        BatteryCycleStatusKind.LAST_KNOWN -> "LAST KNOWN"
+        BatteryCycleStatusKind.COMMUNICATION_FAILURE -> "COMM ERR"
+        BatteryCycleStatusKind.UNAVAILABLE -> "UNAVAILABLE"
+    }
+    val cycleSummary = if (cycleDisplay.value != null) {
+        "${cycleDisplay.valueText} cycles · JK BMS"
+    } else {
+        "Unavailable · JK BMS"
+    }
+    CollapsibleSectionCard(
+        sectionKey = AppSectionKeys.OVERVIEW_CYCLE_COUNT,
+        title = "Battery Cycle Count",
+        summary = cycleSummary,
+        badgeText = cycleBadgeText,
+        badgeColor = cycleAccent,
+        icon = Icons.Rounded.Sync,
+        iconTint = cycleAccent,
+        borderColor = if (cycleDisplay.statusKind == BatteryCycleStatusKind.COMMUNICATION_FAILURE) {
+            p.danger.copy(alpha = 0.5f)
+        } else {
+            p.border
+        },
+        contentPadding = 10.dp
+    ) {
+        BatteryCycleCountCard(cycleDisplay = cycleDisplay)
     }
 
     // 5. Compact Audible SOC Alarm Strip
@@ -1644,9 +1591,7 @@ private fun GatewayMonitorTab(
     snap: RemoteDashboardSnapshot,
     serverNowMs: Long,
     activeThemeId: GigaPowerThemeId,
-    clockConfig: ClockPreferences,
     onSelectTheme: (GigaPowerThemeId) -> Unit,
-    onUpdateClock: (ClockPreferences) -> Unit,
     onRefreshGateway: () -> Unit
 ) {
     val p = LocalGigaPowerPalette.current
@@ -1692,10 +1637,10 @@ private fun GatewayMonitorTab(
         DiagRow("Sync / Cloud Error", snap.lastError ?: "None")
     }
 
-    // 2. All 4 Themes + Digital Clock Settings
+    // 2. All 4 Themes
     CollapsibleSectionCard(
         sectionKey = AppSectionKeys.GATEWAY_THEME_CLOCK,
-        title = "Appearance & Digital Clock",
+        title = "Appearance & Theme",
         summary = "Theme: ${activeThemeId.displayName}",
         badgeText = "UI",
         badgeColor = p.accent2,
@@ -1703,9 +1648,7 @@ private fun GatewayMonitorTab(
     ) {
         ThemeSettingsCard(
             activeThemeId = activeThemeId,
-            clockConfig = clockConfig,
-            onSelectTheme = onSelectTheme,
-            onUpdateClock = onUpdateClock
+            onSelectTheme = onSelectTheme
         )
     }
 }
@@ -2401,16 +2344,21 @@ private fun ConnectionTab(
     val gw = snap.gatewayHealth(serverNowMs)
     val fresh = snap.freshness(serverNowMs)
 
+    val gatewayError = listOfNotNull(
+        snap.auth.error?.takeIf { it.isNotBlank() },
+        snap.lastError?.takeIf { it.isNotBlank() }
+    ).firstOrNull()
     val connAlert = when {
-        !snap.auth.signedIn -> "Sign in required to access Firebase telemetry."
-        !snap.auth.emailVerified -> "Email verification required."
-        !gw.isOnline -> "Existing gateway is offline (${gw.label})."
+        !snap.auth.signedIn -> "Sign in with Google required to connect to your BMS gateway."
+        !snap.auth.emailVerified -> "Email verification required by Firebase security rules."
+        !gw.isOnline -> "Gateway offline (${gw.label}) — waiting for heartbeat."
         !snap.rtdbConnected -> "Firebase RTDB disconnected."
+        gatewayError != null -> gatewayError
         else -> null
     }
     CollapsibleSectionCard(
         sectionKey = AppSectionKeys.CONNECTION_GATEWAY,
-        title = "Account & Gateway Connection",
+        title = "Account & Gateway Link",
         summary = "${gw.label} · ${snap.selectedDeviceId ?: "No device"}",
         badgeText = if (gw.isOnline) "ONLINE" else "OFFLINE",
         badgeColor = if (gw.isOnline) p.positive else p.warning,
@@ -2418,7 +2366,10 @@ private fun ConnectionTab(
         contentPadding = 10.dp,
         persistentAlertContent = if (connAlert != null) {
             {
-                PersistentSectionAlert(text = connAlert, accentColor = p.warning)
+                PersistentSectionAlert(
+                    text = connAlert,
+                    accentColor = if (!snap.auth.signedIn || !gw.isOnline || !snap.rtdbConnected) p.warning else p.danger
+                )
             }
         } else null
     ) {
@@ -2571,6 +2522,141 @@ private fun DiagRow(label: String, value: String) {
             fontSize = 10.sp,
             modifier = Modifier.weight(0.55f)
         )
+    }
+}
+
+@Composable
+private fun BatteryCycleCountCard(
+    cycleDisplay: BatteryCycleDisplayState,
+    modifier: Modifier = Modifier
+) {
+    val p = LocalGigaPowerPalette.current
+    val accent = when (cycleDisplay.statusKind) {
+        BatteryCycleStatusKind.ACTUAL_LIVE -> p.positive
+        BatteryCycleStatusKind.LAST_KNOWN -> p.accent
+        BatteryCycleStatusKind.COMMUNICATION_FAILURE -> p.danger
+        BatteryCycleStatusKind.UNAVAILABLE -> p.textMuted
+    }
+    val hasCount = cycleDisplay.value != null
+    val cardGradient = Brush.horizontalGradient(
+        colors = if (p.isDark) {
+            listOf(
+                Color(
+                    red = (p.inset.red + accent.red * 0.08f).coerceAtMost(1f),
+                    green = (p.inset.green + accent.green * 0.08f).coerceAtMost(1f),
+                    blue = (p.inset.blue + accent.blue * 0.10f).coerceAtMost(1f),
+                    alpha = 1f
+                ),
+                p.inset
+            )
+        } else {
+            listOf(
+                p.surface,
+                p.inset
+            )
+        }
+    )
+
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(cardGradient)
+            .border(1.dp, accent.copy(alpha = if (hasCount) 0.35f else 0.22f), RoundedCornerShape(14.dp))
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(44.dp)
+                .clip(CircleShape)
+                .background(accent.copy(alpha = if (p.isDark) 0.16f else 0.11f))
+                .border(1.5.dp, accent.copy(alpha = 0.45f), CircleShape),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Sync,
+                contentDescription = "Battery Cycle Count",
+                tint = accent,
+                modifier = Modifier.size(22.dp)
+            )
+        }
+
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                text = "PHYSICAL BMS CYCLES",
+                color = p.textMuted,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold,
+                fontSize = 9.sp,
+                letterSpacing = 0.8.sp,
+                maxLines = 1
+            )
+            Row(
+                verticalAlignment = Alignment.Bottom,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = if (hasCount) cycleDisplay.valueText else "Unavailable",
+                    color = if (hasCount) p.textPrimary else p.textMuted,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.ExtraBold,
+                    fontSize = if (hasCount) 24.sp else 16.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (hasCount) {
+                    Text(
+                        text = if (cycleDisplay.value == 1L) "cycle" else "cycles",
+                        color = accent,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 11.sp,
+                        modifier = Modifier.padding(bottom = 3.dp)
+                    )
+                }
+            }
+            Text(
+                text = cycleDisplay.statusLabel,
+                color = p.textMuted,
+                fontSize = 10.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+
+        Column(
+            horizontalAlignment = Alignment.End,
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(accent.copy(alpha = if (p.isDark) 0.16f else 0.11f))
+                    .border(1.dp, accent.copy(alpha = 0.42f), RoundedCornerShape(6.dp))
+                    .padding(horizontal = 7.dp, vertical = 3.dp)
+            ) {
+                Text(
+                    text = "JK BMS",
+                    color = accent,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 9.sp,
+                    maxLines = 1
+                )
+            }
+            Text(
+                text = "Physical BMS",
+                color = p.textMuted,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 8.sp,
+                maxLines = 1
+            )
+        }
     }
 }
 

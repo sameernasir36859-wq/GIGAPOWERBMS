@@ -40,10 +40,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.solarwatch.bmspro.ui.theme.ClockFormat
-import com.solarwatch.bmspro.ui.theme.ClockFormatter
-import com.solarwatch.bmspro.ui.theme.ClockPreferences
-import com.solarwatch.bmspro.ui.theme.ClockStyle
 import com.solarwatch.bmspro.ui.theme.GigaPowerThemeId
 import com.solarwatch.bmspro.ui.theme.GigaPowerThemes
 import com.solarwatch.bmspro.ui.theme.GraphHistoryFilter
@@ -63,121 +59,9 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 @Composable
-fun DigitalClockCard(
-    config: ClockPreferences,
-    nowWallMs: Long,
-    modifier: Modifier = Modifier
-) {
-    if (!config.enabled) return
-    val p = LocalGigaPowerPalette.current
-    val parts = remember(nowWallMs / 1000L, config.format) {
-        ClockFormatter.format(nowWallMs, config.format)
-    }
-
-    if (config.style == ClockStyle.COMPACT) {
-        Row(
-            modifier = modifier
-                .fillMaxWidth()
-                .background(p.inset, RoundedCornerShape(10.dp))
-                .border(1.dp, p.border, RoundedCornerShape(10.dp))
-                .padding(horizontal = 12.dp, vertical = 7.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                Text(
-                    text = parts.timeText,
-                    color = p.textPrimary,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 13.sp
-                )
-                if (parts.period.isNotEmpty()) {
-                    Text(
-                        text = parts.period,
-                        color = p.accent,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 10.sp
-                    )
-                }
-            }
-            if (config.showDate) {
-                Text(
-                    text = parts.dateText,
-                    color = p.textMuted,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 10.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-        }
-    } else {
-        Card(
-            modifier = modifier.fillMaxWidth(),
-            colors = CardDefaults.cardColors(containerColor = p.surface),
-            border = BorderStroke(1.dp, p.border)
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 14.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.Bottom
-            ) {
-                Row(
-                    verticalAlignment = Alignment.Bottom,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Text(
-                        text = parts.timeText,
-                        color = p.textPrimary,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 28.sp
-                    )
-                    if (parts.period.isNotEmpty()) {
-                        Text(
-                            text = parts.period,
-                            color = p.accent,
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 13.sp,
-                            modifier = Modifier.padding(bottom = 4.dp)
-                        )
-                    }
-                }
-                Column(horizontalAlignment = Alignment.End) {
-                    Text(
-                        text = "LOCAL TIME (${config.format.label})",
-                        color = p.textMuted,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 9.sp
-                    )
-                    if (config.showDate) {
-                        Text(
-                            text = parts.dateText,
-                            color = p.textPrimary,
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 11.sp
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
 fun ThemeSettingsCard(
     activeThemeId: GigaPowerThemeId,
-    clockConfig: ClockPreferences,
-    onSelectTheme: (GigaPowerThemeId) -> Unit,
-    onUpdateClock: (ClockPreferences) -> Unit
+    onSelectTheme: (GigaPowerThemeId) -> Unit
 ) {
     val p = LocalGigaPowerPalette.current
 
@@ -286,70 +170,6 @@ fun ThemeSettingsCard(
             }
 
             HorizontalDivider(color = p.border)
-
-            // Digital Clock Controls
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "Digital Clock Widget",
-                        color = p.textPrimary,
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 13.sp
-                    )
-                    Text(
-                        text = "Optional local device clock on main dashboard",
-                        color = p.textMuted,
-                        fontSize = 10.sp
-                    )
-                }
-                Switch(
-                    checked = clockConfig.enabled,
-                    onCheckedChange = { onUpdateClock(clockConfig.copy(enabled = it)) }
-                )
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                ClockFormat.entries.forEach { fmt ->
-                    val selected = clockConfig.format == fmt
-                    FilterChip(
-                        selected = selected,
-                        onClick = { onUpdateClock(clockConfig.copy(format = fmt)) },
-                        label = { Text(fmt.label, fontSize = 10.sp) }
-                    )
-                }
-                Spacer(modifier = Modifier.weight(1f))
-                ClockStyle.entries.forEach { st ->
-                    val selected = clockConfig.style == st
-                    FilterChip(
-                        selected = selected,
-                        onClick = { onUpdateClock(clockConfig.copy(style = st)) },
-                        label = { Text(st.label, fontSize = 10.sp) }
-                    )
-                }
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "Show Date on Clock",
-                    color = p.textPrimary,
-                    fontSize = 12.sp
-                )
-                Switch(
-                    checked = clockConfig.showDate,
-                    onCheckedChange = { onUpdateClock(clockConfig.copy(showDate = it)) }
-                )
-            }
 
             Text(
                 text = "Cross-device cloud theme sync is paused to keep Firebase security rules strictly unmodified. Both Android and Web save theme preferences locally.",

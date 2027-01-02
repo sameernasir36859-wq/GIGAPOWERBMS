@@ -704,7 +704,11 @@ object BatteryAnalyticsEngine {
         }
 
         // Strict weak-cell rule: require repeated low-cell evidence above configured trigger diff
-        val triggerMv = (thresholds.balanceTriggerDiffV?.times(1000.0))?.coerceAtLeast(10.0)
+        val triggerMv = thresholds.balanceTriggerDiffV
+            ?.takeIf { it.isFinite() }
+            ?.times(1000.0)
+            ?.takeIf { it.isFinite() }
+            ?.coerceAtLeast(10.0)
         var weakEvidence = false
         val weakAssessment: String
         val multiCellSamples = cleanSamples.filter { s -> s.cellVoltagesV.count { it.isFinite() && it > 0.0 } >= 2 }
@@ -795,18 +799,29 @@ object BatteryAnalyticsEngine {
                 if (dtMs <= 0L || dtMs > MAX_SESSION_GAP_MS) continue
                 val dtHours = dtMs.toDouble() / MS_PER_HOUR
 
-                val iMean = (a.packCurrentA + b.packCurrentA) / 2.0
-                val pAbsMean = (abs(a.packPowerW) + abs(b.packPowerW)) / 2.0
-                val iAbsMean = (abs(a.packCurrentA) + abs(b.packCurrentA)) / 2.0
+                val aCurrent = a.packCurrentA
+                val bCurrent = b.packCurrentA
+                val aPower = a.packPowerW
+                val bPower = b.packPowerW
+                val aSoc = a.socPercent
+                val bSoc = b.socPercent
+                if (!aCurrent.isFinite() || !bCurrent.isFinite() ||
+                    !aPower.isFinite() || !bPower.isFinite() ||
+                    !aSoc.isFinite() || !bSoc.isFinite()
+                ) continue
+
+                val iMean = (aCurrent + bCurrent) / 2.0
+                val pAbsMean = (abs(aPower) + abs(bPower)) / 2.0
+                val iAbsMean = (abs(aCurrent) + abs(bCurrent)) / 2.0
                 val stepAh = iAbsMean * dtHours
-                if (iMean < -CURRENT_IDLE_DEADBAND_A) {
+                if (iMean < -CURRENT_IDLE_DEADBAND_A && stepAh.isFinite()) {
                     ahConsumed += stepAh
                     whConsumed += pAbsMean * dtHours
                 }
 
                 // Unexpected SOC jump check: >=5% shift in <=5 minutes incompatible with integrated Ah
-                val dSoc = b.socPercent - a.socPercent
-                val expectedMaxPct = if (configuredCapacityAh != null && configuredCapacityAh > 0.0) {
+                val dSoc = bSoc - aSoc
+                val expectedMaxPct = if (configuredCapacityAh != null && configuredCapacityAh.isFinite() && configuredCapacityAh > 0.0) {
                     (stepAh / configuredCapacityAh) * 100.0 + 2.0
                 } else 5.0
                 if (abs(dSoc) >= UNEXPECTED_SOC_JUMP_THRESHOLD && abs(dSoc) > expectedMaxPct) {
@@ -830,27 +845,34 @@ object BatteryAnalyticsEngine {
             if (s.size < 4) return@mapNotNull null
             val firstSoc = s.first().socPercent
             val lastSoc = s.last().socPercent
+            if (!firstSoc.isFinite() || !lastSoc.isFinite()) return@mapNotNull null
             val drop = firstSoc - lastSoc
-            if (drop < MIN_CAPACITY_ESTIMATE_SOC_DELTA) return@mapNotNull null
+            if (!drop.isFinite() || drop < MIN_CAPACITY_ESTIMATE_SOC_DELTA) return@mapNotNull null
             var sessAh = 0.0
             for (i in 0 until s.size - 1) {
                 val dtMs = s[i + 1].timestampMs - s[i].timestampMs
                 if (dtMs <= 0L || dtMs > MAX_SESSION_GAP_MS) continue
-                val iMean = (s[i].packCurrentA + s[i + 1].packCurrentA) / 2.0
+                val i1 = s[i].packCurrentA
+                val i2 = s[i + 1].packCurrentA
+                if (!i1.isFinite() || !i2.isFinite()) continue
+                val iMean = (i1 + i2) / 2.0
                 if (iMean < -CURRENT_IDLE_DEADBAND_A) {
-                    sessAh += ((abs(s[i].packCurrentA) + abs(s[i + 1].packCurrentA)) / 2.0) * (dtMs / MS_PER_HOUR)
+                    sessAh += ((abs(i1) + abs(i2)) / 2.0) * (dtMs / MS_PER_HOUR)
                 }
             }
-            if (sessAh <= 0.0) null else Triple(drop, sessAh, sessAh / (drop / 100.0))
+            val implied = if (sessAh.isFinite() && sessAh > 0.0) sessAh / (drop / 100.0) else Double.NaN
+            if (!implied.isFinite()) null else Triple(drop, sessAh, implied)
         }.maxByOrNull { it.first }
 
         val canEstimate = longestDischargeSession != null
         val estimatedCap = longestDischargeSession?.third
         val confidence = if (longestDischargeSession != null) {
-            "Moderate (based on ${longestDischargeSession.first.roundToInt()}% continuous discharge; configured capacity is never auto-modified)."
+            val dropPct = longestDischargeSession.first.takeIf { it.isFinite() }?.roundToInt() ?: 0
+            "Moderate (based on ${dropPct}% continuous discharge; configured capacity is never auto-modified)."
         } else {
             val obsDrop = if (socStart != null && socEnd != null) abs(socStart - socEnd) else 0.0
-            "Insufficient data — observed SOC change (${obsDrop.roundToInt()}%) is below the ${MIN_CAPACITY_ESTIMATE_SOC_DELTA.roundToInt()}% minimum for a reliable estimate. Configured capacity is unchanged."
+            val obsPct = obsDrop.takeIf { it.isFinite() }?.roundToInt() ?: 0
+            "Insufficient data — observed SOC change (${obsPct}%) is below the ${MIN_CAPACITY_ESTIMATE_SOC_DELTA.roundToInt()}% minimum for a reliable estimate. Configured capacity is unchanged."
         }
 
         val stability = when {
@@ -982,7 +1004,7 @@ object BatteryAnalyticsEngine {
         val missingEst = if (medianDtMs != null && medianDtMs > 0L) {
             dts.sumOf { dt ->
                 val ratio = dt.toDouble() / medianDtMs.toDouble()
-                if (ratio >= 2.2) (ratio.roundToInt() - 1).coerceAtLeast(0) else 0
+                if (ratio.isFinite() && ratio >= 2.2) (ratio.roundToInt() - 1).coerceAtLeast(0) else 0
             }
         } else 0
 
@@ -1010,9 +1032,49 @@ object BatteryAnalyticsEngine {
         rawHistory: List<TelemetryHistorySample>
     ): List<BatteryTelemetrySession> {
         if (sessionSlices.isEmpty()) return emptyList()
+        // Pre-compute duplicate & out-of-order counts across all disjoint session windows in one pass.
+        val sessionCount = sessionSlices.size
+        val startTimes = LongArray(sessionCount) { sessionSlices[it].first().timestampMs }
+        val endTimes = LongArray(sessionCount) { sessionSlices[it].last().timestampMs }
+        val dupCounts = IntArray(sessionCount)
+        val oooCounts = IntArray(sessionCount)
+        val prevTsBySession = LongArray(sessionCount)
+        val hasPrevBySession = BooleanArray(sessionCount)
+        val seenTsBySession = Array<HashSet<Long>?>(sessionCount) { null }
+
+        for (sample in rawHistory) {
+            val ts = sample.timestampMs
+            // Binary search for the unique disjoint session containing ts.
+            var lo = 0
+            var hi = sessionCount - 1
+            var foundIdx = -1
+            while (lo <= hi) {
+                val mid = (lo + hi) ushr 1
+                when {
+                    ts < startTimes[mid] -> hi = mid - 1
+                    ts > endTimes[mid] -> lo = mid + 1
+                    else -> {
+                        foundIdx = mid
+                        break
+                    }
+                }
+            }
+            if (foundIdx >= 0) {
+                if (hasPrevBySession[foundIdx] && ts < prevTsBySession[foundIdx]) {
+                    oooCounts[foundIdx]++
+                }
+                prevTsBySession[foundIdx] = ts
+                hasPrevBySession[foundIdx] = true
+                val seen = seenTsBySession[foundIdx] ?: HashSet<Long>().also { seenTsBySession[foundIdx] = it }
+                if (!seen.add(ts)) {
+                    dupCounts[foundIdx]++
+                }
+            }
+        }
+
         return sessionSlices.mapIndexed { idx, s ->
-            val startMs = s.first().timestampMs
-            val endMs = s.last().timestampMs
+            val startMs = startTimes[idx]
+            val endMs = endTimes[idx]
             val durationMs = (endMs - startMs).coerceAtLeast(0L)
             val voltages = s.mapNotNull { it.packVoltageV.takeIf { v -> v.isFinite() && v > 0.0 } }
             val currents = s.mapNotNull { it.packCurrentA.takeIf { c -> c.isFinite() } }
@@ -1030,6 +1092,9 @@ object BatteryAnalyticsEngine {
                 val b = s[i + 1]
                 val dtMs = b.timestampMs - a.timestampMs
                 if (dtMs <= 0L || dtMs > MAX_SESSION_GAP_MS) continue
+                if (!a.packCurrentA.isFinite() || !b.packCurrentA.isFinite() ||
+                    !a.packPowerW.isFinite() || !b.packPowerW.isFinite()
+                ) continue
                 val dtH = dtMs / MS_PER_HOUR
                 val iMean = (a.packCurrentA + b.packCurrentA) / 2.0
                 val iAbsMean = (abs(a.packCurrentA) + abs(b.packCurrentA)) / 2.0
@@ -1048,13 +1113,8 @@ object BatteryAnalyticsEngine {
                 }
             }
 
-            // Count duplicates / out-of-order entries falling within this session's window
-            val rawInWindow = rawHistory.filter { it.timestampMs in startMs..endMs }
-            val dupInWindow = (rawInWindow.size - rawInWindow.distinctBy { it.timestampMs }.size).coerceAtLeast(0)
-            var oooInWindow = 0
-            for (k in 1 until rawInWindow.size) {
-                if (rawInWindow[k].timestampMs < rawInWindow[k - 1].timestampMs) oooInWindow++
-            }
+            val dupInWindow = dupCounts[idx]
+            val oooInWindow = oooCounts[idx]
 
             val dominant = when {
                 weightedDis > weightedChg && weightedDis > 0L -> EnergyFlowState.DISCHARGING

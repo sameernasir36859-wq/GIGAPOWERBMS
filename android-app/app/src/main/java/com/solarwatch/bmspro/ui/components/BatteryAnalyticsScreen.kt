@@ -647,14 +647,28 @@ private fun EnergySessionBarChart(
                 LegendDot("DSG", p.accent)
             }
         }
-        val maxVal = max(1.0, points.maxOfOrNull { max(it.chargeWh, it.dischargeWh) } ?: 1.0)
+        val maxVal = max(
+            1.0,
+            points.mapNotNull { pt ->
+                val c = pt.chargeWh.takeIf { it.isFinite() } ?: 0.0
+                val d = pt.dischargeWh.takeIf { it.isFinite() } ?: 0.0
+                max(c, d)
+            }.maxOrNull() ?: 1.0
+        )
         Canvas(modifier = Modifier.fillMaxWidth().weight(1f)) {
+            if (size.width <= 0f || size.height <= 0f || points.isEmpty()) return@Canvas
             val slotW = size.width / max(1, points.size)
             val barW = (slotW * 0.34f).coerceIn(4.dp.toPx(), 18.dp.toPx())
             points.forEachIndexed { idx, pt ->
                 val cx = slotW * idx + slotW * 0.5f
-                val chgH = ((pt.chargeWh / maxVal) * size.height).toFloat().coerceAtLeast(if (pt.chargeWh > 0) 2.dp.toPx() else 0f)
-                val dsgH = ((pt.dischargeWh / maxVal) * size.height).toFloat().coerceAtLeast(if (pt.dischargeWh > 0) 2.dp.toPx() else 0f)
+                val chg = pt.chargeWh.takeIf { it.isFinite() && it > 0.0 } ?: 0.0
+                val dsg = pt.dischargeWh.takeIf { it.isFinite() && it > 0.0 } ?: 0.0
+                val chgH = ((chg / maxVal) * size.height).toFloat().let {
+                    if (it.isFinite()) it.coerceIn(if (chg > 0.0) 2.dp.toPx() else 0f, size.height) else 0f
+                }
+                val dsgH = ((dsg / maxVal) * size.height).toFloat().let {
+                    if (it.isFinite()) it.coerceIn(if (dsg > 0.0) 2.dp.toPx() else 0f, size.height) else 0f
+                }
                 if (chgH > 0f) {
                     drawRoundRect(
                         color = p.positive,
@@ -934,11 +948,11 @@ private fun CellDistributionBarChart(
     cells: IndividualCellAnalyticsReport,
     p: GigaPowerPalette
 ) {
-    val minV = cells.lowestVoltageV ?: 2.8
-    val maxV = cells.highestVoltageV ?: 3.5
+    val minV = cells.lowestVoltageV?.takeIf { it.isFinite() } ?: 2.8
+    val maxV = cells.highestVoltageV?.takeIf { it.isFinite() } ?: 3.5
     val scaleMin = minV - 0.015
     val scaleMax = maxV + 0.015
-    val span = (scaleMax - scaleMin).coerceAtLeast(0.02)
+    val span = (scaleMax - scaleMin).takeIf { it.isFinite() }?.coerceAtLeast(0.02) ?: 0.02
 
     Box(
         modifier = Modifier
@@ -950,10 +964,11 @@ private fun CellDistributionBarChart(
             .padding(horizontal = 10.dp, vertical = 8.dp)
     ) {
         Canvas(modifier = Modifier.fillMaxWidth().height(52.dp)) {
+            if (size.width <= 0f || size.height <= 0f) return@Canvas
             val slotW = size.width / 8f
             val barW = (slotW * 0.54f).coerceAtLeast(8.dp.toPx())
             for (i in 0 until 8) {
-                val v = cells.cellVoltagesV.getOrNull(i)
+                val v = cells.cellVoltagesV.getOrNull(i)?.takeIf { it.isFinite() }
                 val x = slotW * i + (slotW - barW) * 0.5f
                 if (v == null) {
                     drawRoundRect(
@@ -963,8 +978,9 @@ private fun CellDistributionBarChart(
                         cornerRadius = CornerRadius(3f, 3f)
                     )
                 } else {
-                    val frac = ((v - scaleMin) / span).toFloat().coerceIn(0.12f, 1.0f)
-                    val h = size.height * frac
+                    val rawFrac = ((v - scaleMin) / span).toFloat()
+                    val frac = if (rawFrac.isFinite()) rawFrac.coerceIn(0.12f, 1.0f) else 0.12f
+                    val h = (size.height * frac).coerceIn(0f, size.height)
                     val color = GigaPowerThemes.cellSeriesColors.getOrElse(i) { p.accent }
                     drawRoundRect(
                         color = color,
@@ -1588,9 +1604,10 @@ private fun SimpleSparklineBox(
     unit: String,
     p: GigaPowerPalette
 ) {
-    val minVal = values.minOrNull() ?: 0.0
-    val maxVal = values.maxOrNull() ?: 1.0
-    val span = (maxVal - minVal).coerceAtLeast(0.01)
+    val finiteValues = values.filter { it.isFinite() }
+    val minVal = finiteValues.minOrNull() ?: 0.0
+    val maxVal = finiteValues.maxOrNull() ?: 1.0
+    val span = (maxVal - minVal).takeIf { it.isFinite() }?.coerceAtLeast(0.01) ?: 1.0
 
     Column(
         modifier = Modifier
@@ -1607,7 +1624,9 @@ private fun SimpleSparklineBox(
         ) {
             Text(title, color = p.textMuted, fontSize = 9.5.sp, fontWeight = FontWeight.SemiBold)
             Text(
-                text = String.format(Locale.US, "%.1f–%.1f %s", minVal, maxVal, unit),
+                text = if (finiteValues.isNotEmpty()) {
+                    String.format(Locale.US, "%.1f–%.1f %s", minVal, maxVal, unit)
+                } else "-- $unit",
                 color = lineColor,
                 fontFamily = FontFamily.Monospace,
                 fontSize = 9.sp,
@@ -1615,11 +1634,14 @@ private fun SimpleSparklineBox(
             )
         }
         Canvas(modifier = Modifier.fillMaxWidth().height(54.dp)) {
-            if (values.size < 2) return@Canvas
+            if (finiteValues.size < 2 || size.width <= 0f || size.height <= 0f) return@Canvas
+            val plotH = (size.height - 6.dp.toPx()).coerceAtLeast(1f)
             val path = Path()
-            values.forEachIndexed { idx, v ->
-                val x = (idx.toFloat() / (values.size - 1).toFloat()) * size.width
-                val y = size.height - (((v - minVal) / span).toFloat().coerceIn(0f, 1f) * (size.height - 6.dp.toPx())) - 3.dp.toPx()
+            finiteValues.forEachIndexed { idx, v ->
+                val x = (idx.toFloat() / (finiteValues.size - 1).toFloat()) * size.width
+                val rawNorm = ((v - minVal) / span).toFloat()
+                val norm = if (rawNorm.isFinite()) rawNorm.coerceIn(0f, 1f) else 0f
+                val y = (size.height - (norm * plotH) - 3.dp.toPx()).coerceIn(0f, size.height)
                 if (idx == 0) path.moveTo(x, y) else path.lineTo(x, y)
             }
             drawPath(

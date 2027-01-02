@@ -503,10 +503,11 @@ object BatteryIntelligenceEngine {
             abs(liveCurrentA)
         } else null
 
+        val safeReservePct = (reserveSocPercent.takeIf { it.isFinite() } ?: 20.0).roundToInt()
         val reserveLabel = if (isDefaultReserve) {
-            "${reserveSocPercent.roundToInt()}% default reserve"
+            "${safeReservePct}% default reserve"
         } else {
-            "${reserveSocPercent.roundToInt()}% configured low-SOC"
+            "${safeReservePct}% configured low-SOC"
         }
         val basisNote = String.format(
             Locale.US,
@@ -636,8 +637,31 @@ object BatteryIntelligenceEngine {
         }
 
         // Primary prediction power uses rolling average discharge power when available, else current load.
-        val primaryPowerW = recentAvgDischargeW?.takeIf { it >= MIN_ACTIVE_POWER_W }
-            ?: currentDischargeW!!
+        val primaryPowerW = recentAvgDischargeW?.takeIf { it.isFinite() && it >= MIN_ACTIVE_POWER_W }
+            ?: currentDischargeW?.takeIf { it.isFinite() && it >= MIN_ACTIVE_POWER_W }
+            ?: return BatteryRuntimePrediction(
+                status = RuntimePredictionStatus.MISSING_DATA,
+                headlineText = "Prediction unavailable",
+                explanationText = "Missing valid active discharge power.",
+                estimatedDepletionRuntimeHours = null,
+                estimatedLowSocRuntimeHours = null,
+                estimatedDepletionEpochMs = null,
+                estimatedLowSocEpochMs = null,
+                remainingEnergyWh = remEnergyWh,
+                usableRemainingEnergyWh = usableEnergyWh,
+                liveVoltageEnergyWh = liveEnergyWh,
+                nominalPackVoltageV = nominalPackVoltageV,
+                remainingCapacityAh = remainingCapacityAh,
+                reserveCapacityAh = reserveAh,
+                reserveSocPercent = reserveSocPercent,
+                currentDischargePowerW = currentDischargeW,
+                averageDischargePowerW = recentAvgDischargeW,
+                averagePowerSampleCount = recentAvgSampleCount,
+                liveVoltageV = liveVoltageV,
+                liveDischargeCurrentA = liveDischargeI,
+                scenarios = emptyScenarios("Missing required data"),
+                basisNote = basisNote
+            )
         val depletionHours = safeHours(remEnergyWh, primaryPowerW)
         val lowSocHours = if (usableEnergyWh != null && usableEnergyWh > 0.0) {
             safeHours(usableEnergyWh, primaryPowerW)
@@ -788,6 +812,18 @@ object BatteryIntelligenceEngine {
         val todayStartMs = localDayStartMs(nowMs, timeZone)
         val dayFmt = SimpleDateFormat("MMM d", Locale.US).apply { this.timeZone = timeZone }
         val dailyMap = sortedMapOf<Long, Pair<Double, Double>>() // dayStart -> (disWh, chgWh)
+        var cachedDayStart = Long.MIN_VALUE
+        var cachedNextDayStart = Long.MIN_VALUE
+        fun fastDayStartMs(ts: Long): Long {
+            if (ts >= cachedDayStart && ts < cachedNextDayStart) return cachedDayStart
+            val start = localDayStartMs(ts, timeZone)
+            val cal = Calendar.getInstance(timeZone)
+            cal.timeInMillis = start
+            cal.add(Calendar.DAY_OF_MONTH, 1)
+            cachedDayStart = start
+            cachedNextDayStart = cal.timeInMillis
+            return start
+        }
 
         val seriesPoints = ArrayList<EnergyTimeSeriesPoint>(filtered.size)
         var totalDisWh = 0.0
@@ -827,7 +863,7 @@ object BatteryIntelligenceEngine {
                         val meanI = (prev.packCurrentA + s.packCurrentA) / 2.0
                         val avgAbsW = (abs(p1) + abs(p2)) / 2.0
                         val stepWh = avgAbsW * dtH
-                        val dayKey = localDayStartMs(s.timestampMs, timeZone)
+                        val dayKey = fastDayStartMs(s.timestampMs)
                         val prevBucket = dailyMap[dayKey] ?: (0.0 to 0.0)
                         intervals++
 
@@ -972,7 +1008,7 @@ object BatteryIntelligenceEngine {
         // Projections to 50%, configured reserve, 20%, and 10% (only applicable thresholds shown)
         val rawTargets = linkedMapOf<Int, Pair<String, Boolean>>()
         rawTargets[50] = "50% SOC" to false
-        val reserveInt = reserveSocPercent.roundToInt()
+        val reserveInt = (reserveSocPercent.takeIf { it.isFinite() } ?: 20.0).roundToInt()
         rawTargets[reserveInt] = (if (isDefaultReserve) "$reserveInt% Default Reserve" else "$reserveInt% Configured Reserve") to true
         if (!rawTargets.containsKey(20)) rawTargets[20] = "20% SOC" to false
         if (!rawTargets.containsKey(10)) rawTargets[10] = "10% SOC" to false
@@ -991,7 +1027,10 @@ object BatteryIntelligenceEngine {
                 // Avoid displaying estimates for thresholds that are already passed
                 if (currentSoc != null && currentSoc <= targetDouble) return@mapNotNull null
 
-                if (!canProjectDischarge) {
+                val capAh = configuredCapacityAh
+                val remAh = remainingCapacityAh
+                val avgW = avgDischargePowerW
+                if (!canProjectDischarge || capAh == null || remAh == null || avgW == null || avgW < MIN_ACTIVE_POWER_W) {
                     val reason = when {
                         currentSoc == null -> "Waiting for SOC"
                         freshnessState == TelemetryFreshnessState.STALE -> "Telemetry stale"
@@ -1010,10 +1049,10 @@ object BatteryIntelligenceEngine {
                         statusNote = reason
                     )
                 } else {
-                    val targetAh = configuredCapacityAh!! * (targetDouble / 100.0)
-                    val deltaAh = (remainingCapacityAh!! - targetAh).coerceAtLeast(0.0)
+                    val targetAh = capAh * (targetDouble / 100.0)
+                    val deltaAh = (remAh - targetAh).coerceAtLeast(0.0)
                     val deltaWh = deltaAh * nominalPackVoltageV
-                    val hrs = safeHours(deltaWh, avgDischargePowerW!!)
+                    val hrs = safeHours(deltaWh, avgW)
                     SocThresholdProjection(
                         label = meta.first,
                         targetSocPercent = targetDouble,
@@ -1021,7 +1060,7 @@ object BatteryIntelligenceEngine {
                         estimatedHours = hrs,
                         estimatedEpochMs = hrs?.let { nowMs + (it * MS_PER_HOUR).toLong() },
                         isApplicable = true,
-                        statusNote = "Est. at ${String.format(Locale.US, "%.0f W", avgDischargePowerW)} avg load"
+                        statusNote = "Est. at ${String.format(Locale.US, "%.0f W", avgW)} avg load"
                     )
                 }
             }
