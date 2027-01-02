@@ -5,6 +5,7 @@ import com.solarwatch.bmspro.sync.RemoteFreshnessEvaluator
 import com.solarwatch.bmspro.sync.RemoteFreshnessInfo
 import com.solarwatch.bmspro.sync.RemoteGatewayHealth
 import com.solarwatch.bmspro.sync.RemoteSyncDefaults
+import com.solarwatch.bmspro.sync.TelemetryFreshnessTier
 import com.solarwatch.bmspro.sync.isFirestoreQuotaError
 import com.solarwatch.bmspro.ui.TelemetryFreshnessState
 import java.text.SimpleDateFormat
@@ -47,7 +48,13 @@ data class LiveDataHealthAssessment(
     val rtdbConnected: Boolean,
     val networkAvailable: Boolean,
     val syncErrorDetail: String?,
-    val localReceiveTimeText: String
+    val localReceiveTimeText: String,
+    val lastFirebaseReceiveTimeText: String = "Unavailable",
+    val lastHardwareTimeText: String = "Unavailable (RTDB server ts only)",
+    val freshnessTierLabel: String = TelemetryFreshnessTier.UNAVAILABLE.label,
+    val receptionLagMs: Long? = null,
+    val rxIntervalMs: Long? = null,
+    val duplicatePacketsSkipped: Long = 0L
 )
 
 /**
@@ -132,13 +139,16 @@ object LiveDataHealthEvaluator {
             level = bmsLevel
         )
 
-        // 2. Live Telemetry Freshness (derived strictly from actual last received BMS timestamp)
+        // 2. Live Telemetry Freshness (derived strictly from actual last received BMS/RTDB timestamp)
         val bmsTsMs = telemetry?.updatedAtMs?.takeIf { it > 0L }
-        val freshnessLevel = when (freshness.state) {
-            TelemetryFreshnessState.LIVE_DATA -> DataHealthLevel.LIVE
-            TelemetryFreshnessState.STALE -> DataHealthLevel.WARNING
-            TelemetryFreshnessState.WAITING -> DataHealthLevel.UNAVAILABLE
-            TelemetryFreshnessState.DISCONNECTED -> if (!authenticated) DataHealthLevel.DISCONNECTED else DataHealthLevel.OFFLINE
+        val freshnessLevel = when {
+            freshness.state == TelemetryFreshnessState.LIVE_DATA && freshness.tier == TelemetryFreshnessTier.DELAYED ->
+                DataHealthLevel.WARNING
+            freshness.state == TelemetryFreshnessState.LIVE_DATA -> DataHealthLevel.LIVE
+            freshness.state == TelemetryFreshnessState.STALE -> DataHealthLevel.WARNING
+            freshness.state == TelemetryFreshnessState.WAITING -> DataHealthLevel.UNAVAILABLE
+            freshness.state == TelemetryFreshnessState.DISCONNECTED && !authenticated -> DataHealthLevel.DISCONNECTED
+            else -> DataHealthLevel.OFFLINE
         }
         val freshnessValue = when {
             freshness.state == TelemetryFreshnessState.LIVE_DATA && freshness.ageSeconds != null ->
@@ -347,6 +357,13 @@ object LiveDataHealthEvaluator {
             DataHealthLevel.UNAVAILABLE -> if (telemetry != null && bmsTsMs == null) "Received packet missing valid timestamp" else "Waiting for first real JK BMS telemetry packet"
         }
 
+        val serverCommitTimeText = bmsTsMs?.let { formatTimestamp(it, timeZone) } ?: "Unavailable"
+        val rxLagMs = if (bmsTsMs != null && snap.lastPacketLocalMs != null && snap.lastPacketLocalMs > 0L) {
+            val rxServerAligned = snap.lastPacketLocalMs + snap.rtdbServerOffsetMs
+            (rxServerAligned - bmsTsMs).coerceAtLeast(0L)
+        } else {
+            null
+        }
         return LiveDataHealthAssessment(
             overallLevel = overallLevel,
             overallBadgeLabel = overallBadgeLabel,
@@ -365,7 +382,13 @@ object LiveDataHealthEvaluator {
             rtdbConnected = snap.rtdbConnected,
             networkAvailable = snap.networkAvailable,
             syncErrorDetail = syncError,
-            localReceiveTimeText = localRxText
+            localReceiveTimeText = localRxText,
+            lastFirebaseReceiveTimeText = serverCommitTimeText,
+            lastHardwareTimeText = "Unavailable (RTDB server ts only)",
+            freshnessTierLabel = freshness.tier.label,
+            receptionLagMs = rxLagMs,
+            rxIntervalMs = snap.lastRxIntervalMs,
+            duplicatePacketsSkipped = snap.duplicatePacketsSkipped
         )
     }
 

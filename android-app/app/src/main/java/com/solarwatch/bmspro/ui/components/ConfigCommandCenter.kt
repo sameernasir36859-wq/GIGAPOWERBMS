@@ -223,9 +223,8 @@ fun ConfigCommandCenterSection(
     }
     val cellCountLabel = snap.activeConfig?.cellCount?.takeIf { it > 0 }?.let { "${it}S" }
     val syncError = listOfNotNull(
-        snap.lastRtdbError?.takeIf { it.isNotBlank() },
-        snap.lastFirestoreError?.takeIf { it.isNotBlank() },
-        snap.lastError?.takeIf { it.isNotBlank() }
+        snap.lastCommandError?.takeIf { it.isNotBlank() },
+        snap.lastRtdbError?.takeIf { it.isNotBlank() }
     ).firstOrNull()
 
     val canSend = snap.auth.signedIn &&
@@ -621,36 +620,64 @@ private fun CommandCenterHeroCard(
                     )
                 }
 
-                // Queue Metrics Strip
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    HeroMetricTile(
-                        modifier = Modifier.weight(1f),
-                        tokens = tokens,
-                        label = "PENDING",
-                        value = (queueCounts.pending + queueCounts.inFlight).toString(),
-                        accent = if (queueCounts.activeCount > 0) tokens.amber else tokens.textMuted
-                    )
-                    HeroMetricTile(
-                        modifier = Modifier.weight(1f),
-                        tokens = tokens,
-                        label = "VERIFIED",
-                        value = queueCounts.verified.toString(),
-                        accent = if (queueCounts.verified > 0) tokens.emeraldBright else tokens.textMuted
-                    )
-                    HeroMetricTile(
-                        modifier = Modifier.weight(1f),
-                        tokens = tokens,
-                        label = "FAILED",
-                        value = queueCounts.failed.toString(),
-                        accent = if (queueCounts.failed > 0) tokens.danger else tokens.textMuted
-                    )
+                // Queue Metrics Strip (strictly separated lifecycle states)
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        HeroMetricTile(
+                            modifier = Modifier.weight(1f),
+                            tokens = tokens,
+                            label = "PENDING",
+                            value = queueCounts.pending.toString(),
+                            accent = if (queueCounts.pending > 0) tokens.amber else tokens.textMuted
+                        )
+                        HeroMetricTile(
+                            modifier = Modifier.weight(1f),
+                            tokens = tokens,
+                            label = "IN PROGRESS",
+                            value = queueCounts.inProgress.toString(),
+                            accent = if (queueCounts.inProgress > 0) tokens.cyanBright else tokens.textMuted
+                        )
+                        HeroMetricTile(
+                            modifier = Modifier.weight(1f),
+                            tokens = tokens,
+                            label = "ACK",
+                            value = queueCounts.acknowledged.toString(),
+                            accent = if (queueCounts.acknowledged > 0) tokens.cyanBright else tokens.textMuted
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        HeroMetricTile(
+                            modifier = Modifier.weight(1f),
+                            tokens = tokens,
+                            label = "VERIFIED",
+                            value = queueCounts.verified.toString(),
+                            accent = if (queueCounts.verified > 0) tokens.emeraldBright else tokens.textMuted
+                        )
+                        HeroMetricTile(
+                            modifier = Modifier.weight(1f),
+                            tokens = tokens,
+                            label = "FAILED",
+                            value = queueCounts.failed.toString(),
+                            accent = if (queueCounts.failed > 0) tokens.danger else tokens.textMuted
+                        )
+                        HeroMetricTile(
+                            modifier = Modifier.weight(1f),
+                            tokens = tokens,
+                            label = "EXPIRED",
+                            value = queueCounts.expired.toString(),
+                            accent = if (queueCounts.expired > 0) tokens.amber else tokens.textMuted
+                        )
+                    }
                 }
 
                 Text(
-                    text = "Authenticated commands queue in Firebase for your Gateway phone to write to the JK BMS. Success is shown only after physical readback is verified.",
+                    text = "Authenticated commands queue in Firebase RTDB for your Gateway phone to write to the JK BMS. Success is shown only after authorized physical readback is verified.",
                     color = tokens.textMuted,
                     fontSize = 11.sp,
                     lineHeight = 15.sp
@@ -1412,10 +1439,10 @@ private fun CommandQueueLifecycleCard(
                             fontSize = 13.sp
                         )
                         Text(
-                            text = "${counts.activeCount} active · ${counts.verified} verified · ${counts.failed} failed",
+                            text = "${counts.pending} pending · ${counts.inProgress} in progress · ${counts.acknowledged} ack · ${counts.verified} verified · ${counts.failed} failed · ${counts.expired} expired",
                             color = tokens.textMuted,
                             fontFamily = FontFamily.Monospace,
-                            fontSize = 10.sp
+                            fontSize = 9.5.sp
                         )
                     }
                 }

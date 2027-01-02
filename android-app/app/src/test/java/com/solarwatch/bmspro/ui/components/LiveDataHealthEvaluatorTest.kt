@@ -105,7 +105,40 @@ class LiveDataHealthEvaluatorTest {
         assertEquals(DataHealthLevel.LIVE, result.lastBmsCommunication.level)
         assertEquals(1.0, result.measuredFrequencyHz!!, 0.01)
         assertEquals("1.00 Hz", result.streamFrequency.value)
+        assertEquals("FRESH", result.freshnessTierLabel)
+        assertEquals(500L, result.receptionLagMs)
         assertNull(result.syncErrorDetail)
+    }
+
+    @Test
+    fun delayedTelemetryWithinLiveWindow_isGradedDelayedAndWarning() {
+        val delayedTs = baseNowMs - 12_000L
+        val snap = RemoteDashboardSnapshot(
+            auth = sampleAuth(),
+            rtdbConnected = true,
+            networkAvailable = true,
+            firestoreStatus = "Synced",
+            gatewayStatus = sampleGateway(updatedAtMs = baseNowMs - 2_000L),
+            latestTelemetry = sampleTelemetry(updatedAtMs = delayedTs),
+            lastPacketLocalMs = baseNowMs - 11_750L,
+            lastRxIntervalMs = 520L,
+            duplicatePacketsSkipped = 3L,
+            streamHz = 0.0
+        )
+
+        val result = LiveDataHealthEvaluator.evaluate(
+            snap = snap,
+            serverNowMs = baseNowMs,
+            recentTelemetryEventTimestampsMs = listOf(delayedTs),
+            timeZone = utc
+        )
+
+        assertEquals("DELAYED", result.freshnessTierLabel)
+        assertEquals(DataHealthLevel.WARNING, result.telemetryFreshness.level)
+        assertEquals(DataHealthLevel.WARNING, result.overallLevel)
+        assertEquals(520L, result.rxIntervalMs)
+        assertEquals(3L, result.duplicatePacketsSkipped)
+        assertEquals(250L, result.receptionLagMs)
     }
 
     @Test
@@ -130,6 +163,7 @@ class LiveDataHealthEvaluatorTest {
 
         assertEquals(DataHealthLevel.WARNING, result.overallLevel)
         assertEquals("STALE", result.overallBadgeLabel)
+        assertEquals("STALE", result.freshnessTierLabel)
         assertEquals(DataHealthLevel.WARNING, result.telemetryFreshness.level)
         assertEquals(DataHealthLevel.WARNING, result.streamFrequency.level)
         assertEquals("0.00 Hz", result.streamFrequency.value)

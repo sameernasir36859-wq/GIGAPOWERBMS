@@ -319,11 +319,37 @@ fun LiveDataHealthCard(
                     verticalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
                     HealthPipelineRow("RTDB Connection", if (assessment.rtdbConnected) "Connected" else "Disconnected", p.textMuted, if (assessment.rtdbConnected) emerald else amber)
+                    HealthPipelineRow(
+                        "Freshness Tier",
+                        assessment.freshnessTierLabel,
+                        p.textMuted,
+                        when (assessment.freshnessTierLabel) {
+                            "FRESH" -> emerald
+                            "DELAYED" -> amber
+                            "STALE" -> red
+                            else -> p.textPrimary
+                        }
+                    )
                     HealthPipelineRow("Firestore Status", assessment.firestoreStatus, p.textMuted, p.textPrimary)
                     HealthPipelineRow("Device Network", if (assessment.networkAvailable) "Available" else "Offline", p.textMuted, if (assessment.networkAvailable) emerald else red)
                     HorizontalDivider(color = p.border.copy(alpha = 0.5f))
                     HealthPipelineRow("Packets (Session)", assessment.packetsReceivedSession.toString(), p.textMuted, p.textPrimary)
+                    HealthPipelineRow("Duplicates Skipped", assessment.duplicatePacketsSkipped.toString(), p.textMuted, p.textPrimary)
+                    HealthPipelineRow("RTDB Server Commit", assessment.lastFirebaseReceiveTimeText, p.textMuted, p.textPrimary)
                     HealthPipelineRow("Local Packet Rx", assessment.localReceiveTimeText, p.textMuted, p.textPrimary)
+                    HealthPipelineRow("Hardware BLE Time", assessment.lastHardwareTimeText, p.textMuted, amber)
+                    HealthPipelineRow(
+                        "Rx Interval",
+                        assessment.rxIntervalMs?.let { "${it} ms" } ?: "Unavailable",
+                        p.textMuted,
+                        cyan
+                    )
+                    HealthPipelineRow(
+                        "Reception Lag (est.)",
+                        assessment.receptionLagMs?.let { "${it} ms" } ?: "Unavailable",
+                        p.textMuted,
+                        p.textPrimary
+                    )
                     HealthPipelineRow(
                         "Measured Stream Hz",
                         assessment.measuredFrequencyHz?.let { String.format(Locale.US, "%.2f Hz", it) } ?: "Unavailable",

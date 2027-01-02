@@ -126,11 +126,87 @@ class FirebaseUsageAndOptimizationTest {
 
     @Test
     fun rtdbPublishThrottleRespectsIntervalAndClockSkew() {
-        assertFalse(RtdbPublishThrottle.shouldThrottle(0L, 1_000L, 1_000L))
-        assertTrue(RtdbPublishThrottle.shouldThrottle(1_000L, 1_450L, 1_000L))
-        assertFalse(RtdbPublishThrottle.shouldThrottle(1_000L, 2_000L, 1_000L))
-        assertFalse(RtdbPublishThrottle.shouldThrottle(5_000L, 4_000L, 1_000L))
+        assertFalse(RtdbPublishThrottle.shouldThrottle(0L, 1_000L, 500L))
+        assertTrue(RtdbPublishThrottle.shouldThrottle(1_000L, 1_450L, 500L))
+        assertEquals(50L, RtdbPublishThrottle.remainingWaitMs(1_000L, 1_450L, 500L))
+        assertEquals(12L, RtdbPublishThrottle.remainingWaitMs(1_000L, 1_488L, 500L))
+        assertEquals(0L, RtdbPublishThrottle.remainingWaitMs(1_000L, 1_500L, 500L))
+        assertFalse(RtdbPublishThrottle.shouldThrottle(1_000L, 1_500L, 500L))
+        assertFalse(RtdbPublishThrottle.shouldThrottle(5_000L, 4_000L, 500L))
         assertFalse(RtdbPublishThrottle.shouldThrottle(1_000L, 1_200L, 0L))
+    }
+
+    @Test
+    fun rtdbTelemetryDeduplicatorSkipsUnchangedWithinKeepAliveAndSendsOnChangeOrExpiry() {
+        val baseCells = listOf(3.310, 3.311, 3.312, 3.310)
+        val d1 = RtdbTelemetryDeduplicator.computeDigest(
+            socPercent = 72,
+            sohPercent = 99,
+            packVoltageV = 52.81,
+            packCurrentA = 0.0,
+            packPowerW = 0.0,
+            remainingCapacityAh = 200.0,
+            nominalCapacityAh = 280.0,
+            cycleCount = 12L,
+            mosfetTempC = 30.0,
+            batteryTemp1C = 28.0,
+            batteryTemp2C = 28.2,
+            cellDiffMv = 2.0,
+            balancingCurrentA = 0.0,
+            chargeMosfetOn = true,
+            dischargeMosfetOn = true,
+            balancerEnabled = true,
+            isBalancingActive = false,
+            alarmCount = 0,
+            cellVoltagesV = baseCells
+        )
+        val dSame = RtdbTelemetryDeduplicator.computeDigest(
+            socPercent = 72,
+            sohPercent = 99,
+            packVoltageV = 52.81,
+            packCurrentA = 0.0,
+            packPowerW = 0.0,
+            remainingCapacityAh = 200.0,
+            nominalCapacityAh = 280.0,
+            cycleCount = 12L,
+            mosfetTempC = 30.0,
+            batteryTemp1C = 28.0,
+            batteryTemp2C = 28.2,
+            cellDiffMv = 2.0,
+            balancingCurrentA = 0.0,
+            chargeMosfetOn = true,
+            dischargeMosfetOn = true,
+            balancerEnabled = true,
+            isBalancingActive = false,
+            alarmCount = 0,
+            cellVoltagesV = baseCells
+        )
+        val dCellChanged = RtdbTelemetryDeduplicator.computeDigest(
+            socPercent = 72,
+            sohPercent = 99,
+            packVoltageV = 52.81,
+            packCurrentA = 0.0,
+            packPowerW = 0.0,
+            remainingCapacityAh = 200.0,
+            nominalCapacityAh = 280.0,
+            cycleCount = 12L,
+            mosfetTempC = 30.0,
+            batteryTemp1C = 28.0,
+            batteryTemp2C = 28.2,
+            cellDiffMv = 3.0,
+            balancingCurrentA = 0.0,
+            chargeMosfetOn = true,
+            dischargeMosfetOn = true,
+            balancerEnabled = true,
+            isBalancingActive = false,
+            alarmCount = 0,
+            cellVoltagesV = listOf(3.310, 3.311, 3.313, 3.310)
+        )
+        assertTrue(RtdbTelemetryDeduplicator.shouldSkip(d1, dSame, 1_000L, 5_000L, 15_000L, true))
+        assertFalse(RtdbTelemetryDeduplicator.shouldSkip(d1, dSame, 1_000L, 16_000L, 15_000L, true))
+        assertFalse(RtdbTelemetryDeduplicator.shouldSkip(d1, dCellChanged, 1_000L, 2_000L, 15_000L, true))
+        assertFalse(RtdbTelemetryDeduplicator.shouldSkip(d1, dSame, 1_000L, 2_000L, 15_000L, false))
+        assertFalse(RtdbTelemetryDeduplicator.shouldSkip(null, d1, 1_000L, 2_000L, 15_000L, true))
     }
 
     @Test

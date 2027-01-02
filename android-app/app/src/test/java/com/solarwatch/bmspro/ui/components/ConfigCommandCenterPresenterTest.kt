@@ -154,13 +154,18 @@ class ConfigCommandCenterPresenterTest {
             sampleCommand(id = "c3", status = "acknowledged"),
             sampleCommand(id = "c4", status = "verified_readback", verifiedValue = "3.55"),
             sampleCommand(id = "c5", status = "verified_readback", verifiedValue = ""),
-            sampleCommand(id = "c6", status = "failed_offline")
+            sampleCommand(id = "c6", status = "failed_offline"),
+            sampleCommand(id = "c7", status = "rejected"),
+            sampleCommand(id = "c8", status = "expired")
         )
         val counts = ConfigCommandCenterPresenter.computeQueueCounts(cmds)
         assertEquals(1, counts.pending)
+        assertEquals(1, counts.inProgress)
+        assertEquals(2, counts.acknowledged)
         assertEquals(3, counts.inFlight)
         assertEquals(1, counts.verified)
-        assertEquals(1, counts.failed)
+        assertEquals(2, counts.failed)
+        assertEquals(1, counts.expired)
         assertEquals(4, counts.activeCount)
 
         assertEquals(3, ConfigCommandCenterPresenter.lifecycleStepIndex("verified_readback", "3.55"))

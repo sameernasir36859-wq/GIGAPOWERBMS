@@ -26,6 +26,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Analytics
+import androidx.compose.material.icons.rounded.BarChart
 import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.CloudOff
@@ -41,6 +42,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Router
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SystemUpdate
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.AlertDialog
@@ -144,6 +146,14 @@ import com.solarwatch.bmspro.ui.theme.GigaPowerThemes
 import com.solarwatch.bmspro.ui.theme.GraphPreferences
 import com.solarwatch.bmspro.ui.theme.LocalGigaPowerPalette
 import com.solarwatch.bmspro.ui.theme.UiPreferencesRepository
+import com.solarwatch.bmspro.ui.navigation.CustomizeDashboardScreen
+import com.solarwatch.bmspro.ui.navigation.DashboardNavigationPolicy
+import com.solarwatch.bmspro.ui.navigation.DashboardSectionId
+import com.solarwatch.bmspro.ui.navigation.LocalNavigationLayoutController
+import com.solarwatch.bmspro.ui.navigation.NavigationLayoutController
+import com.solarwatch.bmspro.ui.navigation.NavigationPreferencesRepository
+import com.solarwatch.bmspro.ui.navigation.NavigationRegistry
+import androidx.compose.ui.graphics.vector.ImageVector
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -152,26 +162,20 @@ import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
-private enum class RemoteDashboardTab(val label: String, val fullTitle: String, val group: String) {
-    OVERVIEW("Overview", "Overview", "Monitor"),
-    CELLS("Cells", "Cell Matrix", "Monitor"),
-    HISTORY("History", "History & Exports", "Monitor"),
-    BATTERY_ANALYTICS("Analytics", "Battery Analytics", "Monitor"),
-    CONTROLS("Controls", "Controls", "Control"),
-    CONFIG("Config", "Configuration", "Control"),
-    CONNECTION("Connect", "Connection", "System"),
-    GATEWAY("Gateway", "Gateway & Cloud", "System"),
-    USAGE("Usage", "Firebase Usage", "System"),
-    ALARMS("Alarms", "Alarm Settings", "System")
+private fun iconForSectionId(sectionId: String): ImageVector = when (sectionId) {
+    DashboardSectionId.OVERVIEW -> Icons.Rounded.Dashboard
+    DashboardSectionId.CELLS -> Icons.Rounded.GridView
+    DashboardSectionId.HISTORY -> Icons.Rounded.History
+    DashboardSectionId.BATTERY_ANALYTICS -> Icons.Rounded.Analytics
+    DashboardSectionId.CONTROLS -> Icons.Rounded.PowerSettingsNew
+    DashboardSectionId.CONFIG -> Icons.Rounded.Settings
+    DashboardSectionId.CONNECTION -> Icons.Rounded.Wifi
+    DashboardSectionId.GATEWAY -> Icons.Rounded.Router
+    DashboardSectionId.USAGE -> Icons.Rounded.BarChart
+    DashboardSectionId.ALARMS -> Icons.Rounded.NotificationsActive
+    DashboardSectionId.MORE -> Icons.Rounded.MoreHoriz
+    else -> Icons.Rounded.Dashboard
 }
-
-private val PRIMARY_BOTTOM_TABS = listOf(
-    RemoteDashboardTab.OVERVIEW,
-    RemoteDashboardTab.CELLS,
-    RemoteDashboardTab.HISTORY,
-    RemoteDashboardTab.CONTROLS,
-    RemoteDashboardTab.CONFIG
-)
 
 @Composable
 fun SolarWatchDashboardRoot(
@@ -208,14 +212,28 @@ fun SolarWatchDashboardRoot(
     var activeThemeId by remember { mutableStateOf(uiPrefs.loadThemeId()) }
     var clockConfig by remember { mutableStateOf(uiPrefs.loadClockPreferences()) }
     var graphConfig by remember { mutableStateOf(uiPrefs.loadGraphPreferences()) }
-    var activeTab by remember {
+    val navController = remember(context) {
+        NavigationLayoutController(NavigationPreferencesRepository(context))
+    }
+    var activeSectionId by remember {
         mutableStateOf(
-            if (openUpdateCenterSignal > 0) RemoteDashboardTab.CONFIG else RemoteDashboardTab.OVERVIEW
+            if (openUpdateCenterSignal > 0) DashboardSectionId.CONFIG else DashboardSectionId.OVERVIEW
         )
     }
+    var isCustomizingNavigation by remember { mutableStateOf(false) }
+    val activeSectionDef = NavigationRegistry.findById(activeSectionId)
+        ?: NavigationRegistry.requireById(DashboardSectionId.OVERVIEW)
+    val visibleBottomIds = remember(navController.config) {
+        DashboardNavigationPolicy.visibleBottomBarIds(navController.config)
+    }
+    val visibleMoreIds = remember(navController.config) {
+        DashboardNavigationPolicy.visibleMoreMenuIds(navController.config)
+    }
+
     LaunchedEffect(openUpdateCenterSignal) {
         if (openUpdateCenterSignal > 0) {
-            activeTab = RemoteDashboardTab.CONFIG
+            isCustomizingNavigation = false
+            activeSectionId = DashboardSectionId.CONFIG
         }
     }
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
@@ -235,12 +253,12 @@ fun SolarWatchDashboardRoot(
         }
     }
 
-    // Close drawer first or navigate back to Overview before exiting.
-    BackHandler(enabled = drawerState.isOpen || activeTab != RemoteDashboardTab.OVERVIEW) {
-        if (drawerState.isOpen) {
-            scope.launch { drawerState.close() }
-        } else {
-            activeTab = RemoteDashboardTab.OVERVIEW
+    // Back priority: close drawer -> close Customize Dashboard -> return to Overview -> exit.
+    BackHandler(enabled = drawerState.isOpen || isCustomizingNavigation || activeSectionId != DashboardSectionId.OVERVIEW) {
+        when {
+            drawerState.isOpen -> scope.launch { drawerState.close() }
+            isCustomizingNavigation -> isCustomizingNavigation = false
+            else -> activeSectionId = DashboardSectionId.OVERVIEW
         }
     }
 
@@ -269,7 +287,8 @@ fun SolarWatchDashboardRoot(
 
     CompositionLocalProvider(
         LocalGigaPowerPalette provides palette,
-        LocalSectionCollapseController provides sectionController
+        LocalSectionCollapseController provides sectionController,
+        LocalNavigationLayoutController provides navController
     ) {
         MaterialTheme(colorScheme = palette.toMaterialColorScheme()) {
             ModalNavigationDrawer(
@@ -286,57 +305,106 @@ fun SolarWatchDashboardRoot(
                                 .padding(horizontal = 12.dp, vertical = 14.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            Text(
-                                text = "GIGAPOWERBMS",
-                                color = palette.textPrimary,
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.ExtraBold,
-                                fontSize = 16.sp,
-                                modifier = Modifier.padding(horizontal = 10.dp)
-                            )
-                            Text(
-                                text = "Remote Firebase Client · No Direct BLE",
-                                color = palette.accent,
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 10.sp,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 2.dp)
-                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column {
+                                    Text(
+                                        text = "GIGAPOWERBMS",
+                                        color = palette.textPrimary,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        fontSize = 16.sp
+                                    )
+                                    Text(
+                                        text = "Remote Firebase Client · No Direct BLE",
+                                        color = palette.accent,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 10.sp
+                                    )
+                                }
+                                IconButton(
+                                    onClick = {
+                                        isCustomizingNavigation = true
+                                        scope.launch { drawerState.close() }
+                                    }
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.Tune,
+                                        contentDescription = "Customize Dashboard",
+                                        tint = palette.accent,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                            }
                             HorizontalDivider(color = palette.border, modifier = Modifier.padding(vertical = 6.dp))
 
-                            listOf("Monitor", "Control", "System").forEach { groupName ->
+                            Text(
+                                text = "MORE MENU",
+                                color = palette.textMuted,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 10.sp,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+                            )
+                            if (visibleMoreIds.isEmpty()) {
                                 Text(
-                                    text = groupName.uppercase(Locale.US),
+                                    text = "All sections are currently on your Bottom Navigation bar.",
                                     color = palette.textMuted,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.SemiBold,
-                                    fontSize = 10.sp,
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+                                    fontSize = 11.sp,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
                                 )
-                                RemoteDashboardTab.entries.filter { it.group == groupName }.forEach { tab ->
-                                    val icon = when (tab) {
-                                        RemoteDashboardTab.OVERVIEW -> Icons.Rounded.Dashboard
-                                        RemoteDashboardTab.CELLS -> Icons.Rounded.GridView
-                                        RemoteDashboardTab.HISTORY -> Icons.Rounded.History
-                                        RemoteDashboardTab.BATTERY_ANALYTICS -> Icons.Rounded.Analytics
-                                        RemoteDashboardTab.CONTROLS -> Icons.Rounded.PowerSettingsNew
-                                        RemoteDashboardTab.CONFIG -> Icons.Rounded.Settings
-                                        RemoteDashboardTab.CONNECTION -> Icons.Rounded.Wifi
-                                        RemoteDashboardTab.GATEWAY -> Icons.Rounded.Router
-                                        RemoteDashboardTab.USAGE -> Icons.Rounded.Analytics
-                                        RemoteDashboardTab.ALARMS -> Icons.Rounded.NotificationsActive
-                                    }
+                            } else {
+                                visibleMoreIds.forEach { sectionId ->
+                                    val def = NavigationRegistry.requireById(sectionId)
                                     NavigationDrawerItem(
-                                        label = { Text(tab.fullTitle, fontSize = 13.sp, maxLines = 1) },
-                                        icon = { Icon(icon, contentDescription = tab.fullTitle, modifier = Modifier.size(18.dp)) },
-                                        selected = activeTab == tab,
+                                        label = { Text(def.fullTitle, fontSize = 13.sp, maxLines = 1) },
+                                        icon = {
+                                            Icon(
+                                                iconForSectionId(sectionId),
+                                                contentDescription = def.fullTitle,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        },
+                                        selected = !isCustomizingNavigation && activeSectionId == sectionId,
                                         onClick = {
-                                            activeTab = tab
+                                            isCustomizingNavigation = false
+                                            activeSectionId = sectionId
                                             scope.launch { drawerState.close() }
                                         }
                                     )
                                 }
                             }
 
+                            HorizontalDivider(color = palette.border, modifier = Modifier.padding(vertical = 6.dp))
+                            Text(
+                                text = "DASHBOARD",
+                                color = palette.textMuted,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 10.sp,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+                            )
+                            NavigationDrawerItem(
+                                label = { Text("Customize Dashboard", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1) },
+                                icon = {
+                                    Icon(
+                                        Icons.Rounded.Tune,
+                                        contentDescription = "Customize Dashboard",
+                                        tint = palette.accent,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                },
+                                selected = isCustomizingNavigation,
+                                onClick = {
+                                    isCustomizingNavigation = true
+                                    scope.launch { drawerState.close() }
+                                }
+                            )
                             NavigationDrawerItem(
                                 label = { Text("App Updates & About", fontSize = 13.sp, maxLines = 1) },
                                 icon = {
@@ -348,7 +416,8 @@ fun SolarWatchDashboardRoot(
                                 },
                                 selected = false,
                                 onClick = {
-                                    activeTab = RemoteDashboardTab.CONFIG
+                                    isCustomizingNavigation = false
+                                    activeSectionId = DashboardSectionId.CONFIG
                                     scope.launch { drawerState.close() }
                                 }
                             )
@@ -361,7 +430,7 @@ fun SolarWatchDashboardRoot(
                     topBar = {
                         RemoteDashboardHeader(
                             snap = snap,
-                            sectionTitle = activeTab.fullTitle,
+                            sectionTitle = if (isCustomizingNavigation) "Customize Dashboard" else activeSectionDef.fullTitle,
                             gatewayOnline = gatewayHealth.isOnline,
                             gatewayLabel = gatewayHealth.label,
                             freshness = freshness,
@@ -377,27 +446,45 @@ fun SolarWatchDashboardRoot(
                             containerColor = palette.surface,
                             contentColor = palette.textPrimary
                         ) {
-                            PRIMARY_BOTTOM_TABS.forEach { tab ->
-                                val icon = when (tab) {
-                                    RemoteDashboardTab.OVERVIEW -> Icons.Rounded.Dashboard
-                                    RemoteDashboardTab.CELLS -> Icons.Rounded.GridView
-                                    RemoteDashboardTab.HISTORY -> Icons.Rounded.History
-                                    RemoteDashboardTab.CONTROLS -> Icons.Rounded.PowerSettingsNew
-                                    else -> Icons.Rounded.Settings
-                                }
+                            visibleBottomIds.forEach { sectionId ->
+                                val def = NavigationRegistry.requireById(sectionId)
                                 NavigationBarItem(
-                                    selected = activeTab == tab,
-                                    onClick = { activeTab = tab },
-                                    icon = { Icon(icon, contentDescription = tab.fullTitle, modifier = Modifier.size(20.dp)) },
-                                    label = { Text(tab.label, fontSize = 9.sp, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) }
+                                    selected = !isCustomizingNavigation && activeSectionId == sectionId,
+                                    onClick = {
+                                        isCustomizingNavigation = false
+                                        activeSectionId = sectionId
+                                    },
+                                    icon = {
+                                        Icon(
+                                            iconForSectionId(sectionId),
+                                            contentDescription = def.fullTitle,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    },
+                                    label = {
+                                        Text(
+                                            def.shortLabel,
+                                            fontSize = if (visibleBottomIds.size >= 6) 8.sp else 9.sp,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                 )
                             }
-                            val secondarySelected = activeTab !in PRIMARY_BOTTOM_TABS
+                            val secondarySelected = isCustomizingNavigation || activeSectionId !in visibleBottomIds
                             NavigationBarItem(
                                 selected = secondarySelected,
                                 onClick = { scope.launch { drawerState.open() } },
                                 icon = { Icon(Icons.Rounded.MoreHoriz, contentDescription = "More sections", modifier = Modifier.size(20.dp)) },
-                                label = { Text("More", fontSize = 9.sp, maxLines = 1, softWrap = false) }
+                                label = {
+                                    Text(
+                                        "More",
+                                        fontSize = if (visibleBottomIds.size >= 6) 8.sp else 9.sp,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
                             )
                         }
                     }
@@ -408,8 +495,19 @@ fun SolarWatchDashboardRoot(
                             .background(palette.canvas)
                             .padding(innerPadding)
                     ) {
+                        if (isCustomizingNavigation) {
+                            CustomizeDashboardScreen(
+                                controller = navController,
+                                iconForSection = ::iconForSectionId,
+                                onBack = { isCustomizingNavigation = false },
+                                onOpenSection = { sectionId ->
+                                    isCustomizingNavigation = false
+                                    activeSectionId = sectionId
+                                }
+                            )
+                        } else {
                         val scrollState = rememberScrollState()
-                        LaunchedEffect(activeTab) {
+                        LaunchedEffect(activeSectionId) {
                             scrollState.scrollTo(0)
                         }
                         Column(
@@ -428,36 +526,37 @@ fun SolarWatchDashboardRoot(
                                 )
                             }
 
-                            if (updateState.shouldShowBanner && activeTab != RemoteDashboardTab.CONFIG) {
+                            if (updateState.shouldShowBanner && activeSectionId != DashboardSectionId.CONFIG) {
                                 UpdateAvailableBanner(
                                     state = updateState,
                                     onUpdateNow = {
                                         resolvedUpdater.startDownloadAndInstall(onRequestInstallPermission)
                                     },
-                                    onOpenDetails = { activeTab = RemoteDashboardTab.CONFIG },
+                                    onOpenDetails = { activeSectionId = DashboardSectionId.CONFIG },
                                     onDismiss = { resolvedUpdater.dismissBannerForCurrentRelease() }
                                 )
                             }
 
-                            val activeSectionKeys = when (activeTab) {
-                                RemoteDashboardTab.OVERVIEW -> AppSectionKeys.OVERVIEW_ALL
-                                RemoteDashboardTab.CELLS -> AppSectionKeys.CELLS_ALL
-                                RemoteDashboardTab.HISTORY -> AppSectionKeys.HISTORY_ALL
-                                RemoteDashboardTab.BATTERY_ANALYTICS -> AppSectionKeys.ANALYTICS_ALL
-                                RemoteDashboardTab.CONTROLS -> AppSectionKeys.CONTROLS_ALL
-                                RemoteDashboardTab.CONFIG -> AppSectionKeys.CONFIG_ALL
-                                RemoteDashboardTab.CONNECTION -> AppSectionKeys.CONNECTION_ALL
-                                RemoteDashboardTab.GATEWAY -> AppSectionKeys.GATEWAY_ALL
-                                RemoteDashboardTab.USAGE -> AppSectionKeys.USAGE_ALL
-                                RemoteDashboardTab.ALARMS -> AppSectionKeys.ALARMS_ALL
+                            val activeSectionKeys = when (activeSectionId) {
+                                DashboardSectionId.OVERVIEW -> AppSectionKeys.OVERVIEW_ALL
+                                DashboardSectionId.CELLS -> AppSectionKeys.CELLS_ALL
+                                DashboardSectionId.HISTORY -> AppSectionKeys.HISTORY_ALL
+                                DashboardSectionId.BATTERY_ANALYTICS -> AppSectionKeys.ANALYTICS_ALL
+                                DashboardSectionId.CONTROLS -> AppSectionKeys.CONTROLS_ALL
+                                DashboardSectionId.CONFIG -> AppSectionKeys.CONFIG_ALL
+                                DashboardSectionId.CONNECTION -> AppSectionKeys.CONNECTION_ALL
+                                DashboardSectionId.GATEWAY -> AppSectionKeys.GATEWAY_ALL
+                                DashboardSectionId.USAGE -> AppSectionKeys.USAGE_ALL
+                                DashboardSectionId.ALARMS -> AppSectionKeys.ALARMS_ALL
+                                else -> AppSectionKeys.OVERVIEW_ALL
                             }
                             ScreenSectionControlsBar(
-                                screenTitle = activeTab.fullTitle,
+                                screenTitle = activeSectionDef.fullTitle,
                                 sectionKeys = activeSectionKeys
                             )
 
-                            when (activeTab) {
-                                RemoteDashboardTab.OVERVIEW -> {
+                            when (activeSectionId) {
+                                DashboardSectionId.OVERVIEW -> {
                                     DashboardTabContent(
                                         snap = snap,
                                         serverNowMs = serverNowMs,
@@ -492,7 +591,7 @@ fun SolarWatchDashboardRoot(
                                         onRefreshDevices = { remoteRepo.refreshDiscoveryAndHistory() },
                                         onRefreshHistory = { remoteRepo.loadHistoryNow() },
                                         onSelectDevice = { id, name -> remoteRepo.selectGatewayDevice(id, name) },
-                                        onOpenAlarmSettings = { activeTab = RemoteDashboardTab.ALARMS },
+                                        onOpenAlarmSettings = { activeSectionId = DashboardSectionId.ALARMS },
                                         onTestAlarm = {
                                             alarmManager.startTestAlarmSound(
                                                 deviceId = snap.selectedDeviceId,
@@ -506,11 +605,11 @@ fun SolarWatchDashboardRoot(
                                     )
                                 }
 
-                                RemoteDashboardTab.CELLS -> {
+                                DashboardSectionId.CELLS -> {
                                     CellMatrixTab(snap = snap, serverNowMs = serverNowMs)
                                 }
 
-                                RemoteDashboardTab.HISTORY -> {
+                                DashboardSectionId.HISTORY -> {
                                     HistoryAndExportsTab(
                                         snap = snap,
                                         serverNowMs = serverNowMs,
@@ -525,7 +624,7 @@ fun SolarWatchDashboardRoot(
                                     )
                                 }
 
-                                RemoteDashboardTab.BATTERY_ANALYTICS -> {
+                                DashboardSectionId.BATTERY_ANALYTICS -> {
                                     BatteryAnalyticsScreen(
                                         snap = snap,
                                         serverNowMs = serverNowMs,
@@ -534,7 +633,7 @@ fun SolarWatchDashboardRoot(
                                     )
                                 }
 
-                                RemoteDashboardTab.CONTROLS -> {
+                                DashboardSectionId.CONTROLS -> {
                                     RemoteControlsTab(
                                         snap = snap,
                                         gatewayOnline = gatewayHealth.isOnline,
@@ -544,7 +643,7 @@ fun SolarWatchDashboardRoot(
                                     )
                                 }
 
-                                RemoteDashboardTab.CONFIG -> {
+                                DashboardSectionId.CONFIG -> {
                                     CollapsibleSectionCard(
                                         sectionKey = AppSectionKeys.CONFIG_APP_UPDATES,
                                         title = "App Updates & About",
@@ -614,7 +713,7 @@ fun SolarWatchDashboardRoot(
                                     }
                                 }
 
-                                RemoteDashboardTab.CONNECTION -> {
+                                DashboardSectionId.CONNECTION -> {
                                     ConnectionTab(
                                         snap = snap,
                                         serverNowMs = serverNowMs,
@@ -641,7 +740,7 @@ fun SolarWatchDashboardRoot(
                                     )
                                 }
 
-                                RemoteDashboardTab.GATEWAY -> {
+                                DashboardSectionId.GATEWAY -> {
                                     GatewayMonitorTab(
                                         snap = snap,
                                         serverNowMs = serverNowMs,
@@ -671,14 +770,14 @@ fun SolarWatchDashboardRoot(
                                     )
                                 }
 
-                                RemoteDashboardTab.USAGE -> {
+                                DashboardSectionId.USAGE -> {
                                     FirebaseUsagePanel(
                                         usageTracker = remoteRepo.usageTracker,
                                         queueStats = DurableQueueStats()
                                     )
                                 }
 
-                                RemoteDashboardTab.ALARMS -> {
+                                DashboardSectionId.ALARMS -> {
                                     AlarmSettingsTab(
                                         alarmConfig = alarmConfig,
                                         alarmState = alarmState,
@@ -726,6 +825,7 @@ fun SolarWatchDashboardRoot(
                                 }
                             }
                             Spacer(modifier = Modifier.height(12.dp))
+                        }
                         }
                     }
                 }

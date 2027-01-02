@@ -170,7 +170,7 @@ object QuotaWarningEvaluator {
 }
 
 data class FirebaseOptimizationConfig(
-    val rtdbPublishIntervalMs: Long = 1_000L,
+    val rtdbPublishIntervalMs: Long = 500L,
     val firestoreMirrorIntervalMs: Long = 300_000L,
     val historyBatchIntervalMs: Long = 300_000L,
     val firestoreSyncEnabled: Boolean = true,
@@ -184,7 +184,7 @@ data class FirebaseOptimizationConfig(
     val referenceQuotaProfile: FirestoreQuotaProfile = FirestoreQuotaProfile.UNVERIFIED
 ) {
     fun normalized(): FirebaseOptimizationConfig = copy(
-        rtdbPublishIntervalMs = pickNearestLong(rtdbPublishIntervalMs, FirebaseQuotaReferenceCaps.RTDB_INTERVAL_OPTIONS_MS, 1_000L),
+        rtdbPublishIntervalMs = pickNearestLong(rtdbPublishIntervalMs, FirebaseQuotaReferenceCaps.RTDB_INTERVAL_OPTIONS_MS, 500L),
         firestoreMirrorIntervalMs = pickNearestLong(firestoreMirrorIntervalMs, FirebaseQuotaReferenceCaps.FIRESTORE_MIRROR_INTERVAL_OPTIONS_MS, 300_000L),
         historyBatchIntervalMs = pickNearestLong(historyBatchIntervalMs, FirebaseQuotaReferenceCaps.HISTORY_BATCH_INTERVAL_OPTIONS_MS, 300_000L),
         historyLoadLimit = pickNearestInt(historyLoadLimit, FirebaseQuotaReferenceCaps.HISTORY_LOAD_LIMIT_OPTIONS, 40),
@@ -349,9 +349,90 @@ object Utf8PayloadEstimator {
 
 object RtdbPublishThrottle {
     fun shouldThrottle(lastPublishedMs: Long, nowMs: Long, intervalMs: Long): Boolean {
-        if (intervalMs <= 0L || lastPublishedMs <= 0L) return false
+        return remainingWaitMs(lastPublishedMs, nowMs, intervalMs) > 0L
+    }
+
+    /**
+     * Exact wait time remaining before the next RTDB write without an artificial minimum sleep floor.
+     */
+    fun remainingWaitMs(lastPublishedMs: Long, nowMs: Long, intervalMs: Long): Long {
+        if (intervalMs <= 0L || lastPublishedMs <= 0L) return 0L
+        if (nowMs < lastPublishedMs) return 0L
+        return (intervalMs - (nowMs - lastPublishedMs)).coerceAtLeast(0L)
+    }
+}
+
+/**
+ * Deduplicates unchanged live RTDB telemetry payloads while enforcing a periodic keep-alive
+ * write so dashboard freshness never drifts to DELAYED/STALE on a steady idle battery bank.
+ */
+object RtdbTelemetryDeduplicator {
+    const val DEFAULT_KEEPALIVE_MS = 15_000L
+
+    fun computeDigest(
+        socPercent: Int,
+        sohPercent: Int,
+        packVoltageV: Double,
+        packCurrentA: Double,
+        packPowerW: Double,
+        remainingCapacityAh: Double,
+        nominalCapacityAh: Double,
+        cycleCount: Long?,
+        mosfetTempC: Double,
+        batteryTemp1C: Double,
+        batteryTemp2C: Double?,
+        cellDiffMv: Double,
+        balancingCurrentA: Double,
+        chargeMosfetOn: Boolean,
+        dischargeMosfetOn: Boolean,
+        balancerEnabled: Boolean,
+        isBalancingActive: Boolean,
+        alarmCount: Int,
+        cellVoltagesV: List<Double>
+    ): String {
+        fun fmt(v: Double?, factor: Double): String {
+            if (v == null || !v.isFinite()) return "na"
+            return kotlin.math.round(v * factor).toLong().toString()
+        }
+        val sb = StringBuilder(192)
+        sb.append(socPercent.coerceIn(0, 100)).append('|')
+            .append(sohPercent).append('|')
+            .append(fmt(packVoltageV, 100.0)).append('|')
+            .append(fmt(packCurrentA, 100.0)).append('|')
+            .append(fmt(packPowerW, 10.0)).append('|')
+            .append(fmt(remainingCapacityAh, 100.0)).append('|')
+            .append(fmt(nominalCapacityAh, 10.0)).append('|')
+            .append(cycleCount ?: -1L).append('|')
+            .append(fmt(mosfetTempC, 10.0)).append('|')
+            .append(fmt(batteryTemp1C, 10.0)).append('|')
+            .append(fmt(batteryTemp2C, 10.0)).append('|')
+            .append(fmt(cellDiffMv, 1.0)).append('|')
+            .append(fmt(balancingCurrentA, 100.0)).append('|')
+            .append(if (chargeMosfetOn) '1' else '0')
+            .append(if (dischargeMosfetOn) '1' else '0')
+            .append(if (balancerEnabled) '1' else '0')
+            .append(if (isBalancingActive) '1' else '0').append('|')
+            .append(alarmCount).append('|')
+        for (i in cellVoltagesV.indices) {
+            if (i > 0) sb.append(',')
+            sb.append(fmt(cellVoltagesV[i], 1000.0))
+        }
+        return sb.toString()
+    }
+
+    fun shouldSkip(
+        previousDigest: String?,
+        nextDigest: String,
+        lastPublishedMs: Long,
+        nowMs: Long,
+        keepAliveMs: Long = DEFAULT_KEEPALIVE_MS,
+        dedupeEnabled: Boolean = true
+    ): Boolean {
+        if (!dedupeEnabled) return false
+        if (previousDigest.isNullOrBlank() || lastPublishedMs <= 0L) return false
         if (nowMs < lastPublishedMs) return false
-        return (nowMs - lastPublishedMs) < intervalMs
+        if (previousDigest != nextDigest) return false
+        return (nowMs - lastPublishedMs) < keepAliveMs
     }
 }
 
@@ -714,7 +795,7 @@ class FirebaseUsageTracker(
                 FirebaseQuotaReferenceCaps.WARNING_LEVELS
             }
             FirebaseOptimizationConfig(
-                rtdbPublishIntervalMs = obj.optLong("rtdbPublishIntervalMs", 1_000L),
+                rtdbPublishIntervalMs = obj.optLong("rtdbPublishIntervalMs", 500L),
                 firestoreMirrorIntervalMs = obj.optLong("firestoreMirrorIntervalMs", 300_000L),
                 historyBatchIntervalMs = obj.optLong("historyBatchIntervalMs", 300_000L),
                 firestoreSyncEnabled = obj.optBoolean("firestoreSyncEnabled", true),

@@ -762,6 +762,7 @@ class FirebaseSyncRepository {
         const val FAST_FAILURE_COOLDOWN_MS = 500L
         const val DEFAULT_COMMAND_TTL_MS = 90_000L
         const val GATEWAY_HEARTBEAT_INTERVAL_MS = 15_000L
+        const val RTDB_UNCHANGED_KEEPALIVE_MS = 15_000L
         const val FIRESTORE_HEARTBEAT_INTERVAL_MS = 300_000L
         const val FIRESTORE_QUOTA_COOLDOWN_MS = 600_000L
         const val AUTO_TOKEN_REFRESH_COOLDOWN_MS = 30_000L
@@ -864,6 +865,10 @@ class FirebaseSyncRepository {
     private var lastFsTelemetryDigest: String? = null
     @Volatile
     private var lastRtdbPublishMonoMs: Long = 0L
+    @Volatile
+    private var lastRtdbTelemetryDigest: String? = null
+    @Volatile
+    private var lastRtdbTelemetryDigestDeviceId: String? = null
     @Volatile
     private var firestoreQuotaCooldownUntilMonoMs: Long = 0L
 
@@ -1649,8 +1654,8 @@ class FirebaseSyncRepository {
         } else {
             val intervalMs = usageTracker.config.value.rtdbPublishIntervalMs
             val nowMono = SystemClock.elapsedRealtime()
-            if (RtdbPublishThrottle.shouldThrottle(lastRtdbPublishMonoMs, nowMono, intervalMs)) {
-                val waitMs = (intervalMs - (nowMono - lastRtdbPublishMonoMs)).coerceIn(50L, intervalMs)
+            val waitMs = RtdbPublishThrottle.remainingWaitMs(lastRtdbPublishMonoMs, nowMono, intervalMs)
+            if (waitMs > 0L) {
                 kotlinx.coroutines.delay(waitMs)
             }
             if (!networkAvailable) {
@@ -1844,7 +1849,7 @@ class FirebaseSyncRepository {
                 val resolved = resolveCloudDeviceId(user.uid, dev, "hardware_ble")
                 if (attachedCommandUid != user.uid ||
                     attachedCommandDeviceId != resolved ||
-                    (firestoreCommandListener == null && (!isFirestoreInQuotaCooldown() || rtdb == null)) ||
+                    (rtdb == null && firestoreCommandListener == null && !isFirestoreInQuotaCooldown()) ||
                     (rtdb != null && rtdbCommandListener == null)
                 ) {
                     dev to cb
@@ -2286,6 +2291,8 @@ class FirebaseSyncRepository {
         rtdbOwnerWrittenPrefixes.clear()
         rtdbRegisteredDeviceNames.clear()
         rtdbShellRegisteredKeys.clear()
+        lastRtdbTelemetryDigest = null
+        lastRtdbTelemetryDigestDeviceId = null
     }
 
     private suspend fun clearRegistrationCaches(expectedGeneration: Long, nextUid: String?) {
@@ -2335,7 +2342,7 @@ class FirebaseSyncRepository {
                 if (targetDevice != null && targetCb != null &&
                     (attachedCommandUid != nextUid ||
                         attachedCommandDeviceId != resolvedTargetId ||
-                        (firestoreCommandListener == null && (!isFirestoreInQuotaCooldown() || rtdb == null)) ||
+                        (rtdb == null && firestoreCommandListener == null && !isFirestoreInQuotaCooldown()) ||
                         (rtdb != null && rtdbCommandListener == null))
                 ) {
                     pendingTarget = targetDevice to targetCb
@@ -3387,6 +3394,42 @@ class FirebaseSyncRepository {
         val uid = requireVerifiedUid("RTDB telemetry write") ?: return false
         val database = rtdb ?: return false
         val deviceId = resolveCloudDeviceId(uid, rawDeviceId, "hardware_ble")
+        val checkMono = SystemClock.elapsedRealtime()
+        val safeCellsForDigest = frame.cells.take(32).map { it.voltageV }
+        val isBalancingActive = frame.balanceActionCode != 0 && kotlin.math.abs(frame.balancingCurrentA) > 0.01
+        val nextDigest = RtdbTelemetryDeduplicator.computeDigest(
+            socPercent = frame.socPercent.coerceIn(0, 100),
+            sohPercent = frame.sohPercent,
+            packVoltageV = frame.packVoltageV.coerceIn(0.0, 200.0),
+            packCurrentA = frame.packCurrentA.coerceIn(-1000.0, 1000.0),
+            packPowerW = frame.packPowerW.coerceIn(-100000.0, 100000.0),
+            remainingCapacityAh = frame.remainingCapacityAh,
+            nominalCapacityAh = frame.nominalCapacityAh.coerceIn(0.0, 5000.0),
+            cycleCount = frame.cycleCount?.takeIf { it in 0L..Jk02Protocol.MAX_VALID_CYCLE_COUNT },
+            mosfetTempC = frame.mosfetTempC,
+            batteryTemp1C = frame.batteryTemp1C,
+            batteryTemp2C = frame.batteryTemp2C?.takeIf { it.isFinite() },
+            cellDiffMv = frame.cellDiffMv,
+            balancingCurrentA = frame.balancingCurrentA,
+            chargeMosfetOn = frame.chargeMosfetOn,
+            dischargeMosfetOn = frame.dischargeMosfetOn,
+            balancerEnabled = frame.balancerEnabled,
+            isBalancingActive = isBalancingActive,
+            alarmCount = Integer.bitCount(frame.alarmMask),
+            cellVoltagesV = safeCellsForDigest
+        )
+        val sameDigestDevice = lastRtdbTelemetryDigestDeviceId == deviceId
+        if (sameDigestDevice && RtdbTelemetryDeduplicator.shouldSkip(
+                previousDigest = lastRtdbTelemetryDigest,
+                nextDigest = nextDigest,
+                lastPublishedMs = lastRtdbPublishMonoMs,
+                nowMs = checkMono,
+                keepAliveMs = RTDB_UNCHANGED_KEEPALIVE_MS,
+                dedupeEnabled = usageTracker.config.value.dedupeTelemetryWrites
+            )
+        ) {
+            return true
+        }
         val tStart = SystemClock.elapsedRealtime()
         val baseFields = buildTelemetryFields(uid, deviceId, frame)
         val rtdbPayload = HashMap(baseFields).apply {
@@ -3406,6 +3449,8 @@ class FirebaseSyncRepository {
             val nowMono = SystemClock.elapsedRealtime()
             val dt = (nowMono - tStart).coerceAtLeast(1L)
             lastRtdbPublishMonoMs = nowMono
+            lastRtdbTelemetryDigest = nextDigest
+            lastRtdbTelemetryDigestDeviceId = deviceId
             lastRtdbUploadLatencyMs = dt
             lastUploadLatencyMs = dt
             lastPublishedWallMs = System.currentTimeMillis()
@@ -3808,70 +3853,74 @@ class FirebaseSyncRepository {
         seenCommands.add(safeCmdId)
         seenCommands.add("expired:$safeCmdId")
 
-        coroutineScope {
-            val fsJob = db?.let { firestore ->
-                async {
-                    runBoundedFirebaseOp(
-                        operation = "Firestore command expiry update ($deviceId/$safeCmdId)",
-                        channel = CHANNEL_COMMANDS_FIRESTORE
-                    ) {
-                        val docRef = firestore.collection("devices").document(deviceId)
-                            .collection("commands").document(safeCmdId)
-                        val snap = docRef.get().await()
-                        usageTracker.recordFirestoreRead(1L)
-                        if (!snap.exists()) return@runBoundedFirebaseOp
-                        val currentStatus = snap.getString("status")
-                        if (currentStatus in TERMINAL_COMMAND_STATUSES) return@runBoundedFirebaseOp
-                        docRef.update(
-                            mapOf(
-                                "status" to "expired",
-                                "verifiedValue" to "",
-                                "errorMessage" to safeReason,
-                                "updatedAt" to FieldValue.serverTimestamp()
-                            )
-                        ).await()
-                        usageTracker.recordFirestoreWrite(1L)
-                    }
-                }
-            }
-            val rtdbJob = rtdb?.let { database ->
-                async {
-                    runBoundedFirebaseOp(
-                        operation = "RTDB command expiry update ($deviceId/$safeCmdId)",
-                        channel = CHANNEL_COMMANDS_RTDB
-                    ) {
-                        val cmdRef = database.reference
-                            .child("devices").child(deviceId)
-                            .child("commands").child(safeCmdId)
-                        val snap = cmdRef.get().await()
-                        usageTracker.recordRtdbRead(Utf8PayloadEstimator.estimateBytes(snap.value))
-                        if (!snap.exists()) return@runBoundedFirebaseOp
-                        if (!hasRequiredRtdbCommandFields(snap)) {
-                            logWarn("Skipping RTDB expiry update for $deviceId/$safeCmdId: incomplete command node")
-                            return@runBoundedFirebaseOp
-                        }
-                        val currentStatus = snap.child("status").getValue(String::class.java)
-                        if (currentStatus in TERMINAL_COMMAND_STATUSES) return@runBoundedFirebaseOp
-                        val expPatch = mapOf(
+        val database = rtdb
+        val firestore = db
+        val shouldMirrorFs = firestore != null && !isFirestoreInQuotaCooldown()
+
+        val runFsExpiry: suspend () -> Unit = {
+            if (firestore != null && shouldMirrorFs) {
+                runBoundedFirebaseOp(
+                    operation = "Firestore command expiry update ($deviceId/$safeCmdId)",
+                    channel = CHANNEL_COMMANDS_FIRESTORE
+                ) {
+                    val docRef = firestore.collection("devices").document(deviceId)
+                        .collection("commands").document(safeCmdId)
+                    val snap = docRef.get().await()
+                    usageTracker.recordFirestoreRead(1L)
+                    if (!snap.exists()) return@runBoundedFirebaseOp
+                    val currentStatus = snap.getString("status")
+                    if (currentStatus in TERMINAL_COMMAND_STATUSES) return@runBoundedFirebaseOp
+                    docRef.update(
+                        mapOf(
                             "status" to "expired",
                             "verifiedValue" to "",
                             "errorMessage" to safeReason,
-                            "updatedAt" to 0L
+                            "updatedAt" to FieldValue.serverTimestamp()
                         )
-                        cmdRef.updateChildren(
-                            mapOf(
-                                "status" to "expired",
-                                "verifiedValue" to "",
-                                "errorMessage" to safeReason,
-                                "updatedAt" to ServerValue.TIMESTAMP
-                            )
-                        ).await()
-                        usageTracker.recordRtdbWrite(Utf8PayloadEstimator.estimateBytes(expPatch))
-                    }
+                    ).await()
+                    usageTracker.recordFirestoreWrite(1L)
                 }
             }
-            fsJob?.await()
-            rtdbJob?.await()
+        }
+
+        if (database != null) {
+            if (shouldMirrorFs) {
+                syncScope.launch { runFsExpiry() }
+            }
+            runBoundedFirebaseOp(
+                operation = "RTDB command expiry update ($deviceId/$safeCmdId)",
+                channel = CHANNEL_COMMANDS_RTDB
+            ) {
+                val cmdRef = database.reference
+                    .child("devices").child(deviceId)
+                    .child("commands").child(safeCmdId)
+                val snap = cmdRef.get().await()
+                usageTracker.recordRtdbRead(Utf8PayloadEstimator.estimateBytes(snap.value))
+                if (!snap.exists()) return@runBoundedFirebaseOp
+                if (!hasRequiredRtdbCommandFields(snap)) {
+                    logWarn("Skipping RTDB expiry update for $deviceId/$safeCmdId: incomplete command node")
+                    return@runBoundedFirebaseOp
+                }
+                val currentStatus = snap.child("status").getValue(String::class.java)
+                if (currentStatus in TERMINAL_COMMAND_STATUSES) return@runBoundedFirebaseOp
+                val expPatch = mapOf(
+                    "status" to "expired",
+                    "verifiedValue" to "",
+                    "errorMessage" to safeReason,
+                    "updatedAt" to 0L
+                )
+                cmdRef.updateChildren(
+                    mapOf(
+                        "status" to "expired",
+                        "verifiedValue" to "",
+                        "errorMessage" to safeReason,
+                        "updatedAt" to ServerValue.TIMESTAMP
+                    )
+                ).await()
+                usageTracker.recordRtdbWrite(Utf8PayloadEstimator.estimateBytes(expPatch))
+            }
+        } else {
+            runFsExpiry()
         }
     }
 
@@ -3882,14 +3931,24 @@ class FirebaseSyncRepository {
     ) {
         if (isPlaceholderOrDemoDeviceId(rawDeviceId)) return
         val firestore = db
+        val database = rtdb
         val deviceId = resolveCloudDeviceId(uid, rawDeviceId, "hardware_ble")
         val sameTarget = attachedCommandUid == uid && attachedCommandDeviceId == deviceId
-        val needFirestoreAttach = firestore != null &&
+        val needRtdbAttach = database != null && rtdbCommandListener == null
+        // Use RTDB as the sole real-time command listener whenever available.
+        // Only fall back to Firestore command listening when RTDB is genuinely unavailable.
+        val needFirestoreAttach = database == null &&
+            firestore != null &&
             firestoreCommandListener == null &&
-            (!isFirestoreInQuotaCooldown() || rtdb == null)
-        val needRtdbAttach = rtdb != null && rtdbCommandListener == null
+            !isFirestoreInQuotaCooldown()
+
+        if (database != null && firestoreCommandListener != null) {
+            firestoreCommandListener?.remove()
+            firestoreCommandListener = null
+        }
 
         if (sameTarget && !needFirestoreAttach && !needRtdbAttach) {
+            syncActiveListenerCounts()
             return
         }
 
@@ -3897,7 +3956,7 @@ class FirebaseSyncRepository {
             detachCommandListenersLocked()
         }
 
-        if (firestore != null && firestoreCommandListener == null && (!isFirestoreInQuotaCooldown() || rtdb == null)) {
+        if (needFirestoreAttach && firestore != null) {
             firestoreCommandListener = firestore.collection("devices").document(deviceId)
                 .collection("commands")
                 .whereEqualTo("ownerUid", uid)
@@ -4081,7 +4140,11 @@ class FirebaseSyncRepository {
         rawDeviceId: String,
         commandId: String
     ): CommandMarkSentResult {
-        val firestore = db ?: return CommandMarkSentResult(firestoreOk = false, rtdbOk = false)
+        val database = rtdb
+        val firestore = db
+        if (database == null && firestore == null) {
+            return CommandMarkSentResult(firestoreOk = false, rtdbOk = false)
+        }
         val uid = requireVerifiedUid("command sent update")
             ?: return CommandMarkSentResult(firestoreOk = false, rtdbOk = false)
         val deviceId = resolveCloudDeviceId(uid, rawDeviceId, "hardware_ble")
@@ -4102,13 +4165,16 @@ class FirebaseSyncRepository {
         var fsTerminalStatus: String? = null
         var fsExpired = false
 
-        var rtdbOk = rtdb == null
+        var rtdbOk = false
         var rtdbMissing = false
         var rtdbTerminalStatus: String? = null
         var rtdbExpired = false
 
-        coroutineScope {
-            val fsJob = async {
+        val shouldMirrorFs = firestore != null && !isFirestoreInQuotaCooldown()
+        val runFsMarkSent: suspend (recordOutcome: Boolean) -> Boolean = { recordOutcome ->
+            if (firestore == null || !shouldMirrorFs) {
+                false
+            } else {
                 val res = runBoundedFirebaseOp(
                     operation = "Firestore command mark sent ($deviceId/$safeCmdId)",
                     channel = CHANNEL_COMMANDS_FIRESTORE
@@ -4123,12 +4189,12 @@ class FirebaseSyncRepository {
                     }
                     val currentStatus = snap.getString("status")
                     if (currentStatus in TERMINAL_COMMAND_STATUSES) {
-                        fsTerminalStatus = currentStatus
+                        if (recordOutcome) fsTerminalStatus = currentStatus
                         return@runBoundedFirebaseOp false
                     }
                     val expiresAt = snap.getLong("expiresAtMs") ?: commandExpiresAtMs[safeCmdId]
                     if (isCommandExpired(expiresAt)) {
-                        fsExpired = true
+                        if (recordOutcome) fsExpired = true
                         return@runBoundedFirebaseOp false
                     }
                     if (currentStatus == "sent_to_bms" || currentStatus == "acknowledged") {
@@ -4138,59 +4204,63 @@ class FirebaseSyncRepository {
                     usageTracker.recordFirestoreWrite(1L)
                     true
                 }
-                fsOk = res.getOrDefault(false)
+                res.getOrDefault(false)
             }
-            val rtdbJob = rtdb?.let { database ->
-                async {
-                    val res = runBoundedFirebaseOp(
-                        operation = "RTDB command mark sent ($deviceId/$safeCmdId)",
-                        channel = CHANNEL_COMMANDS_RTDB
-                    ) {
-                        val cmdRef = database.reference
-                            .child("devices").child(deviceId)
-                            .child("commands").child(safeCmdId)
-                        val snap = cmdRef.get().await()
-                        usageTracker.recordRtdbRead(Utf8PayloadEstimator.estimateBytes(snap.value))
-                        if (!snap.exists()) {
-                            rtdbMissing = true
-                            logWarn("RTDB command node missing for $deviceId/$safeCmdId; skipping markCommandSentToBms")
-                            return@runBoundedFirebaseOp false
-                        }
-                        if (!hasRequiredRtdbCommandFields(snap)) {
-                            rtdbMissing = true
-                            logWarn("RTDB command node incomplete for $deviceId/$safeCmdId; skipping updateChildren")
-                            return@runBoundedFirebaseOp false
-                        }
-                        val currentStatus = snap.child("status").getValue(String::class.java)
-                        if (currentStatus in TERMINAL_COMMAND_STATUSES) {
-                            rtdbTerminalStatus = currentStatus
-                            return@runBoundedFirebaseOp false
-                        }
-                        val expiresAt = parseNumericLong(snap.child("expiresAtMs").value)
-                            ?: commandExpiresAtMs[safeCmdId]
-                        val updatedAt = parseNumericLong(snap.child("updatedAt").value)
-                        if (isCommandExpired(expiresAt, updatedAt)) {
-                            rtdbExpired = true
-                            return@runBoundedFirebaseOp false
-                        }
-                        if (currentStatus == "sent_to_bms" || currentStatus == "acknowledged") {
-                            return@runBoundedFirebaseOp true
-                        }
-                        if (currentStatus != "pending_gateway") {
-                            logWarn("RTDB command $deviceId/$safeCmdId in unexpected status '$currentStatus'; cannot mark sent_to_bms")
-                            return@runBoundedFirebaseOp false
-                        }
-                        cmdRef.updateChildren(rtdbUpdates).await()
-                        usageTracker.recordRtdbWrite(
-                            Utf8PayloadEstimator.estimateBytes(rtdbUpdates.mapValues { (k, v) -> if (k == "updatedAt") 0L else v })
-                        )
-                        true
-                    }
-                    rtdbOk = res.getOrDefault(false)
+        }
+
+        if (database != null) {
+            // Optional best-effort Firestore mirror: never blocks, delays, or cancels RTDB.
+            if (shouldMirrorFs) {
+                syncScope.launch { runFsMarkSent(false) }
+            }
+            val res = runBoundedFirebaseOp(
+                operation = "RTDB command mark sent ($deviceId/$safeCmdId)",
+                channel = CHANNEL_COMMANDS_RTDB
+            ) {
+                val cmdRef = database.reference
+                    .child("devices").child(deviceId)
+                    .child("commands").child(safeCmdId)
+                val snap = cmdRef.get().await()
+                usageTracker.recordRtdbRead(Utf8PayloadEstimator.estimateBytes(snap.value))
+                if (!snap.exists()) {
+                    rtdbMissing = true
+                    logWarn("RTDB command node missing for $deviceId/$safeCmdId; skipping markCommandSentToBms")
+                    return@runBoundedFirebaseOp false
                 }
+                if (!hasRequiredRtdbCommandFields(snap)) {
+                    rtdbMissing = true
+                    logWarn("RTDB command node incomplete for $deviceId/$safeCmdId; skipping updateChildren")
+                    return@runBoundedFirebaseOp false
+                }
+                val currentStatus = snap.child("status").getValue(String::class.java)
+                if (currentStatus in TERMINAL_COMMAND_STATUSES) {
+                    rtdbTerminalStatus = currentStatus
+                    return@runBoundedFirebaseOp false
+                }
+                val expiresAt = parseNumericLong(snap.child("expiresAtMs").value)
+                    ?: commandExpiresAtMs[safeCmdId]
+                val updatedAt = parseNumericLong(snap.child("updatedAt").value)
+                if (isCommandExpired(expiresAt, updatedAt)) {
+                    rtdbExpired = true
+                    return@runBoundedFirebaseOp false
+                }
+                if (currentStatus == "sent_to_bms" || currentStatus == "acknowledged") {
+                    return@runBoundedFirebaseOp true
+                }
+                if (currentStatus != "pending_gateway") {
+                    logWarn("RTDB command $deviceId/$safeCmdId in unexpected status '$currentStatus'; cannot mark sent_to_bms")
+                    return@runBoundedFirebaseOp false
+                }
+                cmdRef.updateChildren(rtdbUpdates).await()
+                usageTracker.recordRtdbWrite(
+                    Utf8PayloadEstimator.estimateBytes(rtdbUpdates.mapValues { (k, v) -> if (k == "updatedAt") 0L else v })
+                )
+                true
             }
-            fsJob.await()
-            rtdbJob?.await()
+            rtdbOk = res.getOrDefault(false)
+        } else {
+            // Fallback only when RTDB is genuinely unavailable.
+            fsOk = runFsMarkSent(true)
         }
 
         if (fsExpired || rtdbExpired) {
@@ -4233,7 +4303,9 @@ class FirebaseSyncRepository {
         errorMessage: String? = null,
         explicitStatus: String? = null
     ) {
-        val firestore = db ?: return
+        val database = rtdb
+        val firestore = db
+        if (database == null && firestore == null) return
         val uid = requireVerifiedUid("command acknowledgement") ?: return
         val deviceId = resolveCloudDeviceId(uid, rawDeviceId, "hardware_ble")
         val safeCmdId = sanitizeId(commandId)
@@ -4274,8 +4346,9 @@ class FirebaseSyncRepository {
         )
         if (finalErrorMessage != null) rtdbUpdates["errorMessage"] = finalErrorMessage.take(240)
 
-        coroutineScope {
-            val fsJob = async {
+        val shouldMirrorFs = firestore != null && !isFirestoreInQuotaCooldown()
+        val runFsAck: suspend () -> Unit = {
+            if (firestore != null && shouldMirrorFs) {
                 runBoundedFirebaseOp(
                     operation = "Firestore command ack ($deviceId/$safeCmdId)",
                     channel = CHANNEL_COMMANDS_FIRESTORE
@@ -4297,71 +4370,75 @@ class FirebaseSyncRepository {
                     usageTracker.recordFirestoreWrite(1L)
                 }
             }
-            val rtdbJob = rtdb?.let { database ->
-                async {
-                    runBoundedFirebaseOp(
-                        operation = "RTDB command ack ($deviceId/$safeCmdId)",
-                        channel = CHANNEL_COMMANDS_RTDB
-                    ) {
-                        val cmdRef = database.reference
-                            .child("devices").child(deviceId)
-                            .child("commands").child(safeCmdId)
-                        val snap = cmdRef.get().await()
-                        usageTracker.recordRtdbRead(Utf8PayloadEstimator.estimateBytes(snap.value))
-                        if (!snap.exists()) {
-                            logWarn("RTDB command node missing for $deviceId/$safeCmdId; skipping acknowledgeCommand to avoid creating partial node")
-                            return@runBoundedFirebaseOp
-                        }
-                        if (!hasRequiredRtdbCommandFields(snap)) {
-                            logWarn("RTDB command node incomplete for $deviceId/$safeCmdId; skipping updateChildren")
-                            return@runBoundedFirebaseOp
-                        }
-                        val currentRtdbStatus = snap.child("status").getValue(String::class.java)
-                        if (currentRtdbStatus in TERMINAL_COMMAND_STATUSES) {
-                            logWarn("Preserving terminal RTDB status '$currentRtdbStatus' on $deviceId/$safeCmdId")
-                            return@runBoundedFirebaseOp
-                        }
-                        val estAckBytes = Utf8PayloadEstimator.estimateBytes(
-                            rtdbUpdates.mapValues { (k, v) -> if (k == "updatedAt") 0L else v }
-                        )
+        }
 
-                        if (finalStatus == "acknowledged" || finalStatus == "verified_readback") {
-                            when (currentRtdbStatus) {
-                                "pending_gateway" -> {
-                                    val sentPatch = mapOf(
-                                        "status" to "sent_to_bms",
-                                        "verifiedValue" to "",
-                                        "updatedAt" to 0L
-                                    )
-                                    // RTDB rules forbid pending_gateway -> acknowledged; transition to sent_to_bms first.
-                                    cmdRef.updateChildren(
-                                        mapOf(
-                                            "status" to "sent_to_bms",
-                                            "verifiedValue" to "",
-                                            "updatedAt" to ServerValue.TIMESTAMP
-                                        )
-                                    ).await()
-                                    usageTracker.recordRtdbWrite(Utf8PayloadEstimator.estimateBytes(sentPatch))
-                                    cmdRef.updateChildren(rtdbUpdates).await()
-                                    usageTracker.recordRtdbWrite(estAckBytes)
-                                }
-                                "sent_to_bms", "acknowledged" -> {
-                                    cmdRef.updateChildren(rtdbUpdates).await()
-                                    usageTracker.recordRtdbWrite(estAckBytes)
-                                }
-                                else -> {
-                                    logWarn("Skipping RTDB ack transition from '$currentRtdbStatus' -> '$finalStatus' on $deviceId/$safeCmdId")
-                                }
-                            }
-                        } else {
+        if (database != null) {
+            // Optional best-effort Firestore mirror: never blocks, delays, or cancels RTDB ack.
+            if (shouldMirrorFs) {
+                syncScope.launch { runFsAck() }
+            }
+            runBoundedFirebaseOp(
+                operation = "RTDB command ack ($deviceId/$safeCmdId)",
+                channel = CHANNEL_COMMANDS_RTDB
+            ) {
+                val cmdRef = database.reference
+                    .child("devices").child(deviceId)
+                    .child("commands").child(safeCmdId)
+                val snap = cmdRef.get().await()
+                usageTracker.recordRtdbRead(Utf8PayloadEstimator.estimateBytes(snap.value))
+                if (!snap.exists()) {
+                    logWarn("RTDB command node missing for $deviceId/$safeCmdId; skipping acknowledgeCommand to avoid creating partial node")
+                    return@runBoundedFirebaseOp
+                }
+                if (!hasRequiredRtdbCommandFields(snap)) {
+                    logWarn("RTDB command node incomplete for $deviceId/$safeCmdId; skipping updateChildren")
+                    return@runBoundedFirebaseOp
+                }
+                val currentRtdbStatus = snap.child("status").getValue(String::class.java)
+                if (currentRtdbStatus in TERMINAL_COMMAND_STATUSES) {
+                    logWarn("Preserving terminal RTDB status '$currentRtdbStatus' on $deviceId/$safeCmdId")
+                    return@runBoundedFirebaseOp
+                }
+                val estAckBytes = Utf8PayloadEstimator.estimateBytes(
+                    rtdbUpdates.mapValues { (k, v) -> if (k == "updatedAt") 0L else v }
+                )
+
+                if (finalStatus == "acknowledged" || finalStatus == "verified_readback") {
+                    when (currentRtdbStatus) {
+                        "pending_gateway" -> {
+                            val sentPatch = mapOf(
+                                "status" to "sent_to_bms",
+                                "verifiedValue" to "",
+                                "updatedAt" to 0L
+                            )
+                            // RTDB rules forbid pending_gateway -> acknowledged; transition to sent_to_bms first.
+                            cmdRef.updateChildren(
+                                mapOf(
+                                    "status" to "sent_to_bms",
+                                    "verifiedValue" to "",
+                                    "updatedAt" to ServerValue.TIMESTAMP
+                                )
+                            ).await()
+                            usageTracker.recordRtdbWrite(Utf8PayloadEstimator.estimateBytes(sentPatch))
                             cmdRef.updateChildren(rtdbUpdates).await()
                             usageTracker.recordRtdbWrite(estAckBytes)
                         }
+                        "sent_to_bms", "acknowledged" -> {
+                            cmdRef.updateChildren(rtdbUpdates).await()
+                            usageTracker.recordRtdbWrite(estAckBytes)
+                        }
+                        else -> {
+                            logWarn("Skipping RTDB ack transition from '$currentRtdbStatus' -> '$finalStatus' on $deviceId/$safeCmdId")
+                        }
                     }
+                } else {
+                    cmdRef.updateChildren(rtdbUpdates).await()
+                    usageTracker.recordRtdbWrite(estAckBytes)
                 }
             }
-            fsJob.await()
-            rtdbJob?.await()
+        } else {
+            // Fallback only when RTDB is genuinely unavailable.
+            runFsAck()
         }
     }
 

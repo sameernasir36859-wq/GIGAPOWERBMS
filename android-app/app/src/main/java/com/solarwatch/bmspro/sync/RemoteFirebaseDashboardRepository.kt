@@ -166,10 +166,18 @@ data class RemoteGatewayHealth(
     val isBmsConnected: Boolean
 )
 
+enum class TelemetryFreshnessTier(val label: String) {
+    FRESH("FRESH"),
+    DELAYED("DELAYED"),
+    STALE("STALE"),
+    UNAVAILABLE("UNAVAILABLE")
+}
+
 data class RemoteFreshnessInfo(
     val state: TelemetryFreshnessState,
     val label: String,
-    val ageSeconds: Double?
+    val ageSeconds: Double?,
+    val tier: TelemetryFreshnessTier = TelemetryFreshnessTier.UNAVAILABLE
 )
 
 /**
@@ -178,6 +186,7 @@ data class RemoteFreshnessInfo(
  */
 object RemoteFreshnessEvaluator {
     const val GATEWAY_STALE_MS = 65_000L
+    const val TELEMETRY_FRESH_MS = 5_000L
     const val TELEMETRY_LIVE_MS = 45_000L
     const val TELEMETRY_DELAYED_MS = 120_000L
 
@@ -271,14 +280,41 @@ object RemoteFreshnessEvaluator {
         val ageMs = (serverNowMs - ts).coerceAtLeast(0L)
         val ageSec = (ageMs / 100.0).roundToInt() / 10.0
         return when {
+            ageMs <= TELEMETRY_FRESH_MS && gatewayHealth.isOnline ->
+                RemoteFreshnessInfo(
+                    state = TelemetryFreshnessState.LIVE_DATA,
+                    label = "LIVE · FRESH",
+                    ageSeconds = ageSec,
+                    tier = TelemetryFreshnessTier.FRESH
+                )
             ageMs <= TELEMETRY_LIVE_MS && gatewayHealth.isOnline ->
-                RemoteFreshnessInfo(TelemetryFreshnessState.LIVE_DATA, "LIVE CLOUD STREAM", ageSec)
+                RemoteFreshnessInfo(
+                    state = TelemetryFreshnessState.LIVE_DATA,
+                    label = "LIVE · DELAYED (${ageSec}s)",
+                    ageSeconds = ageSec,
+                    tier = TelemetryFreshnessTier.DELAYED
+                )
             ageMs <= TELEMETRY_LIVE_MS ->
-                RemoteFreshnessInfo(TelemetryFreshnessState.LIVE_DATA, "RECENT PACKET (${ageSec}s)", ageSec)
+                RemoteFreshnessInfo(
+                    state = TelemetryFreshnessState.LIVE_DATA,
+                    label = "RECENT PACKET (${ageSec}s)",
+                    ageSeconds = ageSec,
+                    tier = TelemetryFreshnessTier.DELAYED
+                )
             ageMs <= TELEMETRY_DELAYED_MS ->
-                RemoteFreshnessInfo(TelemetryFreshnessState.STALE, "STALE (${ageSec}s ago)", ageSec)
+                RemoteFreshnessInfo(
+                    state = TelemetryFreshnessState.STALE,
+                    label = "STALE (${ageSec}s ago)",
+                    ageSeconds = ageSec,
+                    tier = TelemetryFreshnessTier.STALE
+                )
             else ->
-                RemoteFreshnessInfo(TelemetryFreshnessState.STALE, "OLD (${formatAge(ageMs)} ago)", ageSec)
+                RemoteFreshnessInfo(
+                    state = TelemetryFreshnessState.STALE,
+                    label = "OLD (${formatAge(ageMs)} ago)",
+                    ageSeconds = ageSec,
+                    tier = TelemetryFreshnessTier.STALE
+                )
         }
     }
 
@@ -325,12 +361,15 @@ data class RemoteDashboardSnapshot(
     val isLoadingHistory: Boolean = false,
     val historyError: String? = null,
     val lastPacketLocalMs: Long? = null,
+    val lastRxIntervalMs: Long? = null,
     val streamHz: Double = 0.0,
     val packetsReceivedSession: Long = 0L,
+    val duplicatePacketsSkipped: Long = 0L,
     val lastKnownCycleCount: Long? = null,
     val lastError: String? = null,
     val lastRtdbError: String? = null,
     val lastFirestoreError: String? = null,
+    val lastCommandError: String? = null,
     val commandDispatchBusy: Boolean = false,
     val lastCommandMessage: String? = null,
     val networkAvailable: Boolean = false,
@@ -514,6 +553,11 @@ class RemoteFirebaseDashboardRepository(context: Context) {
 
     private val quotaGuard = FirestoreQuotaGuard()
     private val packetTimestampsMs = ArrayDeque<Long>()
+    private var lastAcceptedTelemetryDeviceId: String? = null
+    private var lastAcceptedTelemetryServerTsMs: Long = -1L
+    private var lastAcceptedTelemetryLocalMs: Long = 0L
+    private val lastPersistedOwnerByDevice = mutableMapOf<String, String>()
+    private val lastPersistedCycleByDevice = mutableMapOf<String, Long>()
     private var liveHistorySeq: Long = 1L
     private var attachedDeviceUidKey: String? = null
     private var activeFsListeners = 0
@@ -585,6 +629,11 @@ class RemoteFirebaseDashboardRepository(context: Context) {
             detachDiscoveryListener()
             attachedDeviceUidKey = null
             packetTimestampsMs.clear()
+            lastAcceptedTelemetryDeviceId = null
+            lastAcceptedTelemetryServerTsMs = -1L
+            lastAcceptedTelemetryLocalMs = 0L
+            lastPersistedOwnerByDevice.clear()
+            lastPersistedCycleByDevice.clear()
             _snapshot.value = RemoteDashboardSnapshot(
                 auth = RemoteAuthState(signedIn = false),
                 rtdbConnected = _snapshot.value.rtdbConnected,
@@ -1080,6 +1129,7 @@ class RemoteFirebaseDashboardRepository(context: Context) {
                 historySamples = emptyList(),
                 lastError = null,
                 lastRtdbError = null,
+                lastCommandError = null,
                 lastCommandMessage = null,
                 lastKnownCycleCount = lastCycle,
                 packetsReceivedSession = 0L,
@@ -1270,14 +1320,10 @@ class RemoteFirebaseDashboardRepository(context: Context) {
         }
         if (!quotaGuard.isInCooldown()) {
             attachFirestoreAlarmListener(uid, deviceId)
-            syncFcmTokenForDevice(uid, deviceId)
-            // Load genuine Firestore historical samples once per device switch.
-            scope.launch {
-                loadFirestoreHistory(uid, deviceId)
-            }
-        } else {
-            syncFcmTokenForDevice(uid, deviceId)
         }
+        // Historical Firestore telemetry reads are strictly user-triggered (loadHistoryNow / refresh)
+        // so device attachment never consumes free-tier read quota or blocks live RTDB operation.
+        syncFcmTokenForDevice(uid, deviceId)
     }
 
     private fun attachRtdbDeviceListeners(db: FirebaseDatabase, uid: String, deviceId: String) {
@@ -1293,7 +1339,8 @@ class RemoteFirebaseDashboardRepository(context: Context) {
                     updateRtdbError("Owner UID mismatch on $sPath")
                     return
                 }
-                if (status != null && status.ownerUid == uid) {
+                if (status != null && status.ownerUid == uid && lastPersistedOwnerByDevice[deviceId] != uid) {
+                    lastPersistedOwnerByDevice[deviceId] = uid
                     prefs.edit().putString("$KEY_OWNER_UID_PREFIX$deviceId", uid).apply()
                 }
                 _snapshot.value = _snapshot.value.copy(
@@ -1319,7 +1366,8 @@ class RemoteFirebaseDashboardRepository(context: Context) {
         val tPath = "devices/$deviceId/telemetry/latest"
         val tListener = object : ValueEventListener {
             override fun onDataChange(snap: DataSnapshot) {
-                usageTracker.recordRtdbListenerCallback(snap.value?.toString()?.length?.toLong())
+                // Skip full Map/List.toString() on the hot telemetry path to avoid main-thread GC churn.
+                usageTracker.recordRtdbListenerCallback(null)
                 val frame = parseRtdbTelemetry(deviceId, snap, "RTDB")
                 if (frame != null) {
                     if (frame.ownerUid.isNotBlank() && frame.ownerUid != uid) {
@@ -1328,7 +1376,8 @@ class RemoteFirebaseDashboardRepository(context: Context) {
                         updateRtdbError("Owner UID mismatch on $tPath")
                         return
                     }
-                    if (frame.ownerUid == uid) {
+                    if (frame.ownerUid == uid && lastPersistedOwnerByDevice[deviceId] != uid) {
+                        lastPersistedOwnerByDevice[deviceId] = uid
                         prefs.edit().putString("$KEY_OWNER_UID_PREFIX$deviceId", uid).apply()
                     }
                     handleIncomingTelemetry(uid, deviceId, frame)
@@ -1385,11 +1434,15 @@ class RemoteFirebaseDashboardRepository(context: Context) {
                 }
                 _snapshot.value = _snapshot.value.copy(
                     remoteCommands = cmds,
+                    lastCommandError = null,
                     lastCommandMessage = latestMsg ?: _snapshot.value.lastCommandMessage
                 )
             }
             override fun onCancelled(error: DatabaseError) {
-                Log.w(TAG, "RTDB commands cancelled ($cmdPath): ${error.message}")
+                val msg = "RTDB commands error ($cmdPath): ${error.message}"
+                Log.w(TAG, msg)
+                _snapshot.value = _snapshot.value.copy(lastCommandError = msg)
+                updateRtdbError(msg)
             }
         }
         commandsPath = cmdPath
@@ -1736,6 +1789,9 @@ class RemoteFirebaseDashboardRepository(context: Context) {
         fsCommandsFallbackReg = null
 
         attachedDeviceUidKey = null
+        lastAcceptedTelemetryDeviceId = null
+        lastAcceptedTelemetryServerTsMs = -1L
+        lastAcceptedTelemetryLocalMs = 0L
         updateListenerCounts()
     }
 
@@ -1746,18 +1802,43 @@ class RemoteFirebaseDashboardRepository(context: Context) {
             return
         }
 
+        // Suppress duplicate server snapshots (e.g. cached re-delivery on reconnect) so we never
+        // inflate streamHz, append duplicate history points, or mask stale data as newly received.
+        val incomingServerTs = frame.updatedAtMs
+        if (incomingServerTs != null && incomingServerTs > 0L &&
+            lastAcceptedTelemetryDeviceId == deviceId &&
+            incomingServerTs <= lastAcceptedTelemetryServerTsMs
+        ) {
+            _snapshot.value = _snapshot.value.copy(
+                duplicatePacketsSkipped = _snapshot.value.duplicatePacketsSkipped + 1L
+            )
+            return
+        }
+
         val nowLocal = System.currentTimeMillis()
+        val rxIntervalMs = if (lastAcceptedTelemetryDeviceId == deviceId && lastAcceptedTelemetryLocalMs > 0L) {
+            (nowLocal - lastAcceptedTelemetryLocalMs).coerceAtLeast(1L)
+        } else {
+            null
+        }
+        lastAcceptedTelemetryDeviceId = deviceId
+        if (incomingServerTs != null && incomingServerTs > 0L) {
+            lastAcceptedTelemetryServerTsMs = incomingServerTs
+        }
+        lastAcceptedTelemetryLocalMs = nowLocal
+
         packetTimestampsMs.addLast(nowLocal)
         pruneTimestamps(nowLocal)
         val hz = computeHzLocked()
 
         val validCycle = frame.cycleCount?.let { Jk02Protocol.parseValidatedCycleCount(it) }
-        if (validCycle != null) {
+        if (validCycle != null && lastPersistedCycleByDevice[deviceId] != validCycle) {
+            lastPersistedCycleByDevice[deviceId] = validCycle
             prefs.edit().putLong("$KEY_LAST_CYCLE_PREFIX$deviceId", validCycle).apply()
         }
 
         // Append genuine sample into in-memory graph series.
-        val sampleTs = frame.updatedAtMs ?: nowLocal
+        val sampleTs = incomingServerTs ?: nowLocal
         val updatedHistory = GraphHistoryFilter.appendGenuineSample(
             _snapshot.value.historySamples,
             TelemetryHistorySample(
@@ -1776,6 +1857,7 @@ class RemoteFirebaseDashboardRepository(context: Context) {
             latestTelemetry = frame,
             historySamples = updatedHistory,
             lastPacketLocalMs = nowLocal,
+            lastRxIntervalMs = rxIntervalMs,
             streamHz = hz,
             packetsReceivedSession = _snapshot.value.packetsReceivedSession + 1L,
             lastKnownCycleCount = validCycle ?: _snapshot.value.lastKnownCycleCount,
@@ -2027,13 +2109,15 @@ class RemoteFirebaseDashboardRepository(context: Context) {
         return if (rtdbOk || fsOk) {
             _snapshot.value = _snapshot.value.copy(
                 commandDispatchBusy = false,
+                lastCommandError = null,
                 lastCommandMessage = "Queued ($cmdId) — awaiting gateway execution & JK BMS read-back verification."
             )
             Result.success(cmdId)
         } else {
-            val msg = "Failed to queue remote command. Check Firebase auth, network, and RTDB/Firestore rules."
+            val msg = "Failed to queue remote command. Check Firebase auth, network, and RTDB rules."
             _snapshot.value = _snapshot.value.copy(
                 commandDispatchBusy = false,
+                lastCommandError = msg,
                 lastCommandMessage = msg,
                 lastError = msg
             )

@@ -49,12 +49,17 @@ data class ParamCommandSummary(
 
 data class QueueLifecycleCounts(
     val pending: Int = 0,
-    val inFlight: Int = 0,
+    val inProgress: Int = 0,
+    val acknowledged: Int = 0,
     val verified: Int = 0,
-    val failed: Int = 0
+    val failed: Int = 0,
+    val expired: Int = 0
 ) {
+    val inFlight: Int
+        get() = inProgress + acknowledged
+
     val activeCount: Int
-        get() = pending + inFlight
+        get() = pending + inProgress + acknowledged
 }
 
 /**
@@ -373,23 +378,29 @@ object ConfigCommandCenterPresenter {
 
     fun computeQueueCounts(commands: List<RemoteCommandRecord>): QueueLifecycleCounts {
         var pending = 0
-        var inFlight = 0
+        var inProgress = 0
+        var acknowledged = 0
         var verified = 0
         var failed = 0
+        var expired = 0
         commands.forEach { cmd ->
             when {
                 RemoteFreshnessEvaluator.isCommandConfirmedSuccess(cmd.status, cmd.verifiedValue) -> verified++
-                cmd.status == "rejected" || cmd.status == "failed_offline" || cmd.status == "expired" -> failed++
-                cmd.status == "sent_to_bms" || cmd.status == "acknowledged" ||
-                    (cmd.status == "verified_readback" && cmd.verifiedValue.isNullOrBlank()) -> inFlight++
+                cmd.status == "expired" -> expired++
+                cmd.status == "rejected" || cmd.status == "failed_offline" -> failed++
+                cmd.status == "acknowledged" ||
+                    (cmd.status == "verified_readback" && cmd.verifiedValue.isNullOrBlank()) -> acknowledged++
+                cmd.status == "sent_to_bms" -> inProgress++
                 else -> pending++
             }
         }
         return QueueLifecycleCounts(
             pending = pending,
-            inFlight = inFlight,
+            inProgress = inProgress,
+            acknowledged = acknowledged,
             verified = verified,
-            failed = failed
+            failed = failed,
+            expired = expired
         )
     }
 
