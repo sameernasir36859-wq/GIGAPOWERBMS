@@ -209,37 +209,51 @@ private fun ProfessionalHistoryGraphCard(
     onUpdateHiddenCells: (Set<Int>) -> Unit,
     onRefreshHistory: () -> Unit
 ) {
-    // Clean light instrument surface matching the upgraded visual direction
-    val cardBg = Color(0xFFFFFFFF)
-    val cardBorder = Color(0xFFDCE6F0)
-    val plotTopBg = Color(0xFFF6FAFE)
-    val plotBottomBg = Color(0xFFFFFFFF)
-    val subtleSurface = Color(0xFFF1F6FB)
-    val hairline = Color(0xFFD6E3EF)
-    val gridLine = Color(0xFFE2ECF5)
+    val p = LocalGigaPowerPalette.current
+    val isDark = p.isDark
 
-    val textPrimary = Color(0xFF0F172A)
-    val textSecondary = Color(0xFF475569)
-    val textMuted = Color(0xFF64748B)
+    val cardBg = p.surface
+    val cardBorder = p.border
+    val plotTopBg = if (isDark) p.inset else Color(0xFFF6FAFE)
+    val plotBottomBg = if (isDark) p.canvas else p.surface
+    val subtleSurface = p.inset
+    val hairline = p.border
+    val gridLine = if (isDark) p.grid else Color(0xFFE2ECF5)
 
-    val emerald = Color(0xFF059669)
-    val emeraldBright = Color(0xFF10B981)
-    val teal = Color(0xFF0E7490)
-    val cyan = Color(0xFF0891B2)
-    val cyanBright = Color(0xFF06B6D4)
-    val amber = Color(0xFFD97706)
-    val danger = Color(0xFFDC2626)
+    val textPrimary = p.textPrimary
+    val textSecondary = if (isDark) p.textPrimary.copy(alpha = 0.82f) else p.textMuted
+    val textMuted = p.textMuted
 
-    val metricPalette = remember(selectedMetric) {
+    val emerald = if (isDark) p.positive else Color(0xFF059669)
+    val emeraldBright = if (isDark) Color(0xFF34D399) else Color(0xFF10B981)
+    val teal = if (isDark) p.accent else Color(0xFF0E7490)
+    val cyan = if (isDark) Color(0xFF22D3EE) else Color(0xFF0891B2)
+    val cyanBright = if (isDark) Color(0xFF38BDF8) else Color(0xFF06B6D4)
+    val amber = p.warning
+    val danger = p.danger
+
+    val metricPalette = remember(selectedMetric, p) {
+        fun buildPalette(primary: Color, lightSoftBg: Color, lightBorder: Color, negative: Color): MetricVisualPalette {
+            return if (isDark) {
+                MetricVisualPalette(
+                    primary = primary,
+                    softBg = primary.copy(alpha = 0.16f),
+                    border = primary.copy(alpha = 0.45f),
+                    negative = negative
+                )
+            } else {
+                MetricVisualPalette(primary, lightSoftBg, lightBorder, negative)
+            }
+        }
         when (selectedMetric) {
-            AnalyticsChartMetric.SOC -> MetricVisualPalette(emerald, Color(0xFFECFDF5), Color(0xFF6EE7B7), cyan)
-            AnalyticsChartMetric.VOLTAGE -> MetricVisualPalette(teal, Color(0xFFECFEFF), Color(0xFF67E8F9), danger)
-            AnalyticsChartMetric.CURRENT -> MetricVisualPalette(emerald, Color(0xFFECFDF5), Color(0xFF6EE7B7), cyan)
-            AnalyticsChartMetric.POWER -> MetricVisualPalette(cyan, Color(0xFFF0F9FF), Color(0xFF7DD3FC), teal)
-            AnalyticsChartMetric.TREND -> MetricVisualPalette(emeraldBright, Color(0xFFECFDF5), Color(0xFF6EE7B7), cyanBright)
-            AnalyticsChartMetric.CELLS -> MetricVisualPalette(teal, Color(0xFFF0F9FF), Color(0xFF7DD3FC), teal)
-            AnalyticsChartMetric.DELTA -> MetricVisualPalette(amber, Color(0xFFFFFBEB), Color(0xFFFCD34D), amber)
-            AnalyticsChartMetric.TEMPERATURE -> MetricVisualPalette(amber, Color(0xFFFFFBEB), Color(0xFFFCD34D), amber)
+            AnalyticsChartMetric.SOC -> buildPalette(emerald, Color(0xFFECFDF5), Color(0xFF6EE7B7), cyan)
+            AnalyticsChartMetric.VOLTAGE -> buildPalette(teal, Color(0xFFECFEFF), Color(0xFF67E8F9), danger)
+            AnalyticsChartMetric.CURRENT -> buildPalette(emerald, Color(0xFFECFDF5), Color(0xFF6EE7B7), cyan)
+            AnalyticsChartMetric.POWER -> buildPalette(cyan, Color(0xFFF0F9FF), Color(0xFF7DD3FC), teal)
+            AnalyticsChartMetric.TREND -> buildPalette(emeraldBright, Color(0xFFECFDF5), Color(0xFF6EE7B7), cyanBright)
+            AnalyticsChartMetric.CELLS -> buildPalette(teal, Color(0xFFF0F9FF), Color(0xFF7DD3FC), teal)
+            AnalyticsChartMetric.DELTA -> buildPalette(amber, Color(0xFFFFFBEB), Color(0xFFFCD34D), amber)
+            AnalyticsChartMetric.TEMPERATURE -> buildPalette(amber, Color(0xFFFFFBEB), Color(0xFFFCD34D), amber)
         }
     }
 
@@ -321,12 +335,16 @@ private fun ProfessionalHistoryGraphCard(
         "ERR" -> danger
         else -> textMuted
     }
-    val statusBg = when (statusText) {
-        "LIVE" -> Color(0xFFDCFCE7)
-        "HIST" -> Color(0xFFE0F2FE)
-        "STALE" -> Color(0xFFFEF3C7)
-        "ERR" -> Color(0xFFFEE2E2)
-        else -> Color(0xFFF1F5F9)
+    val statusBg = if (isDark) {
+        statusColor.copy(alpha = 0.16f)
+    } else {
+        when (statusText) {
+            "LIVE" -> Color(0xFFDCFCE7)
+            "HIST" -> Color(0xFFE0F2FE)
+            "STALE" -> Color(0xFFFEF3C7)
+            "ERR" -> Color(0xFFFEE2E2)
+            else -> Color(0xFFF1F5F9)
+        }
     }
 
     // Determine period trend delta (latest vs first valid sample in visible window)
@@ -338,7 +356,7 @@ private fun ProfessionalHistoryGraphCard(
         shape = RoundedCornerShape(24.dp),
         colors = CardDefaults.cardColors(containerColor = cardBg),
         border = BorderStroke(1.2.dp, cardBorder),
-        elevation = CardDefaults.cardElevation(defaultElevation = 3.dp),
+        elevation = CardDefaults.cardElevation(defaultElevation = if (isDark) 1.dp else 3.dp),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(
@@ -447,6 +465,7 @@ private fun ProfessionalHistoryGraphCard(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(14.dp))
+                    .background(subtleSurface)
                     .background(
                         Brush.horizontalGradient(
                             listOf(metricPalette.softBg, plotTopBg)
@@ -549,17 +568,17 @@ private fun ProfessionalHistoryGraphCard(
                 LightGraphBanner(
                     icon = Icons.Rounded.ErrorOutline,
                     text = historyError,
-                    color = danger,
-                    bg = Color(0xFFFEF2F2),
-                    border = Color(0xFFFCA5A5)
+                    color = if (isDark) Color(0xFFFCA5A5) else danger,
+                    bg = if (isDark) danger.copy(alpha = 0.14f) else Color(0xFFFEF2F2),
+                    border = if (isDark) danger.copy(alpha = 0.45f) else Color(0xFFFCA5A5)
                 )
             } else if (summary.isStaleWindow && filtered.isNotEmpty()) {
                 LightGraphBanner(
                     icon = Icons.Rounded.Schedule,
                     text = "Stale history window — newest record is from ${detailTimeFmt.format(Date(summary.newestTimestampMs!!))}.",
-                    color = Color(0xFFB45309),
-                    bg = Color(0xFFFFFBEB),
-                    border = Color(0xFFFCD34D)
+                    color = if (isDark) amber else Color(0xFFB45309),
+                    bg = if (isDark) amber.copy(alpha = 0.14f) else Color(0xFFFFFBEB),
+                    border = if (isDark) amber.copy(alpha = 0.45f) else Color(0xFFFCD34D)
                 )
             }
 
@@ -580,8 +599,8 @@ private fun ProfessionalHistoryGraphCard(
                     Surface(
                         onClick = { onSelectMetric(metric) },
                         shape = RoundedCornerShape(10.dp),
-                        color = if (active) Color.White else Color.Transparent,
-                        shadowElevation = if (active) 2.dp else 0.dp,
+                        color = if (active) cardBg else Color.Transparent,
+                        shadowElevation = if (active && !isDark) 2.dp else 0.dp,
                         border = if (active) BorderStroke(1.dp, metricPalette.border) else null,
                         modifier = Modifier.heightIn(min = 34.dp)
                     ) {
@@ -634,7 +653,12 @@ private fun ProfessionalHistoryGraphCard(
                         Surface(
                             onClick = { onSelectRange(range) },
                             shape = RoundedCornerShape(9.dp),
-                            color = if (active) emerald else Color.Transparent,
+                            color = if (active) {
+                                if (isDark) p.accent.copy(alpha = 0.22f) else emerald
+                            } else {
+                                Color.Transparent
+                            },
+                            border = if (active && isDark) BorderStroke(1.dp, p.accent.copy(alpha = 0.65f)) else null,
                             modifier = Modifier
                                 .weight(1f)
                                 .heightIn(min = 32.dp)
@@ -642,7 +666,11 @@ private fun ProfessionalHistoryGraphCard(
                             Box(contentAlignment = Alignment.Center) {
                                 Text(
                                     text = range.label,
-                                    color = if (active) Color.White else textSecondary,
+                                    color = if (active) {
+                                        if (isDark) textPrimary else Color.White
+                                    } else {
+                                        textSecondary
+                                    },
                                     fontWeight = if (active) FontWeight.Bold else FontWeight.SemiBold,
                                     fontSize = 10.sp,
                                     maxLines = 1
@@ -992,7 +1020,7 @@ private fun ProfessionalHistoryGraphCard(
                                         val x2 = pad + ((curr.timestampMs - minTs).toFloat() / tsSpan.toFloat()) * w
                                         if (x2 > x1) {
                                             drawRect(
-                                                color = Color(0x1494A3B8),
+                                                color = if (isDark) Color(0x1E64748B) else Color(0x1494A3B8),
                                                 topLeft = Offset(x1, pad),
                                                 size = Size(x2 - x1, h)
                                             )
@@ -1019,7 +1047,7 @@ private fun ProfessionalHistoryGraphCard(
                                 val zeroY = pad + h - (((0.0 - dMin) / dSpan).toFloat().coerceIn(0f, 1f) * h)
                                 if (crossesZero) {
                                     drawLine(
-                                        color = Color(0xFF94A3B8),
+                                        color = if (isDark) textMuted.copy(alpha = 0.55f) else Color(0xFF94A3B8),
                                         start = Offset(pad, zeroY),
                                         end = Offset(pad + w, zeroY),
                                         strokeWidth = 1.3f
@@ -1037,7 +1065,7 @@ private fun ProfessionalHistoryGraphCard(
                                             val color = when {
                                                 s.packCurrentA > EnergyAnalyticsEvaluator.CURRENT_ACTIVE_DEADBAND_A -> emeraldBright
                                                 s.packCurrentA < -EnergyAnalyticsEvaluator.CURRENT_ACTIVE_DEADBAND_A -> cyanBright
-                                                else -> Color(0xFF94A3B8)
+                                                else -> if (isDark) textMuted.copy(alpha = 0.65f) else Color(0xFF94A3B8)
                                             }
                                             drawLine(
                                                 color = color.copy(alpha = 0.9f),
@@ -1081,7 +1109,7 @@ private fun ProfessionalHistoryGraphCard(
                                                 }
                                             }
                                             segments.lastOrNull()?.lastOrNull()?.let { endPt ->
-                                                drawCircle(color = Color.White, radius = 4.2f, center = endPt)
+                                                drawCircle(color = plotBottomBg, radius = 4.2f, center = endPt)
                                                 drawCircle(color = seriesColor, radius = 2.8f, center = endPt)
                                             }
                                         }
@@ -1142,7 +1170,7 @@ private fun ProfessionalHistoryGraphCard(
                                             val v = EnergyAnalyticsEvaluator.readMetricValue(s, selectedMetric) ?: return@let
                                             val x = pad + ((s.timestampMs - minTs).toFloat() / tsSpan.toFloat()) * w
                                             val y = pad + h - (((v - dMin) / dSpan).toFloat().coerceIn(0f, 1f) * h)
-                                            drawCircle(color = Color.White, radius = 5.dp.toPx(), center = Offset(x, y))
+                                            drawCircle(color = plotBottomBg, radius = 5.dp.toPx(), center = Offset(x, y))
                                             drawCircle(color = amber, radius = 3.dp.toPx(), center = Offset(x, y))
                                         }
                                         stats.minIndex?.let { idx ->
@@ -1151,7 +1179,7 @@ private fun ProfessionalHistoryGraphCard(
                                                 val v = EnergyAnalyticsEvaluator.readMetricValue(s, selectedMetric) ?: return@let
                                                 val x = pad + ((s.timestampMs - minTs).toFloat() / tsSpan.toFloat()) * w
                                                 val y = pad + h - (((v - dMin) / dSpan).toFloat().coerceIn(0f, 1f) * h)
-                                                drawCircle(color = Color.White, radius = 5.dp.toPx(), center = Offset(x, y))
+                                                drawCircle(color = plotBottomBg, radius = 5.dp.toPx(), center = Offset(x, y))
                                                 drawCircle(color = cyan, radius = 3.dp.toPx(), center = Offset(x, y))
                                             }
                                         }
@@ -1163,7 +1191,7 @@ private fun ProfessionalHistoryGraphCard(
                                             val x = pad + ((s.timestampMs - minTs).toFloat() / tsSpan.toFloat()) * w
                                             val y = pad + h - (((v - dMin) / dSpan).toFloat().coerceIn(0f, 1f) * h)
                                             drawCircle(color = metricPalette.primary.copy(alpha = 0.25f), radius = 8.dp.toPx(), center = Offset(x, y))
-                                            drawCircle(color = Color.White, radius = 4.6.dp.toPx(), center = Offset(x, y))
+                                            drawCircle(color = plotBottomBg, radius = 4.6.dp.toPx(), center = Offset(x, y))
                                             drawCircle(color = metricPalette.primary, radius = 3.dp.toPx(), center = Offset(x, y))
                                         }
                                     }
@@ -1186,7 +1214,7 @@ private fun ProfessionalHistoryGraphCard(
                                             val color = GigaPowerThemes.cellSeriesColors[(cn - 1) % GigaPowerThemes.cellSeriesColors.size]
                                             sample.cellVoltagesV.getOrNull(cn - 1)?.takeIf { it.isFinite() && it > 0.0 }?.let { v ->
                                                 val y = pad + h - (((v - dMin) / dSpan).toFloat().coerceIn(0f, 1f) * h)
-                                                drawCircle(color = Color.White, radius = 4.8.dp.toPx(), center = Offset(x, y))
+                                                drawCircle(color = plotBottomBg, radius = 4.8.dp.toPx(), center = Offset(x, y))
                                                 drawCircle(color = color, radius = 3.dp.toPx(), center = Offset(x, y))
                                             }
                                         }
@@ -1194,7 +1222,7 @@ private fun ProfessionalHistoryGraphCard(
                                         EnergyAnalyticsEvaluator.readMetricValue(sample, selectedMetric)?.let { v ->
                                             val y = pad + h - (((v - dMin) / dSpan).toFloat().coerceIn(0f, 1f) * h)
                                             drawCircle(color = metricPalette.primary.copy(alpha = 0.28f), radius = 10.dp.toPx(), center = Offset(x, y))
-                                            drawCircle(color = Color.White, radius = 5.5.dp.toPx(), center = Offset(x, y))
+                                            drawCircle(color = plotBottomBg, radius = 5.5.dp.toPx(), center = Offset(x, y))
                                             drawCircle(color = metricPalette.primary, radius = 3.6.dp.toPx(), center = Offset(x, y))
                                         }
                                     }
@@ -1227,7 +1255,7 @@ private fun ProfessionalHistoryGraphCard(
                                         .width(156.dp)
                                         .shadow(4.dp, RoundedCornerShape(12.dp))
                                         .clip(RoundedCornerShape(12.dp))
-                                        .background(Color(0xF7FFFFFF))
+                                        .background(if (isDark) cardBg.copy(alpha = 0.96f) else Color(0xF7FFFFFF))
                                         .border(1.2.dp, metricPalette.border, RoundedCornerShape(12.dp))
                                         .padding(horizontal = 9.dp, vertical = 7.dp)
                                 ) {
@@ -1321,7 +1349,7 @@ private fun ProfessionalHistoryGraphCard(
                             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 LegendDot(color = emeraldBright, label = "Charge (+)")
                                 LegendDot(color = cyanBright, label = "Discharge (−)")
-                                LegendDot(color = Color(0xFF94A3B8), label = "Idle")
+                                LegendDot(color = if (isDark) textMuted.copy(alpha = 0.75f) else Color(0xFF94A3B8), label = "Idle")
                             }
                         } else if (selectedMetric != AnalyticsChartMetric.CELLS) {
                             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -1463,18 +1491,23 @@ private fun GraphStatCard(
     unit: String,
     accent: Color
 ) {
+    val p = LocalGigaPowerPalette.current
+    val isDark = p.isDark
+    val bg = if (isDark) p.inset else Color(0xFFF6FAFE)
+    val borderColor = if (isDark) p.border else Color(0xFFD6E3EF)
+
     Column(
         modifier = modifier
             .clip(RoundedCornerShape(12.dp))
-            .background(Color(0xFFF6FAFE))
-            .border(1.dp, Color(0xFFD6E3EF), RoundedCornerShape(12.dp))
+            .background(bg)
+            .border(1.dp, borderColor, RoundedCornerShape(12.dp))
             .padding(horizontal = 7.dp, vertical = 7.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(2.dp)
     ) {
         Text(
             text = label,
-            color = Color(0xFF64748B),
+            color = p.textMuted,
             fontWeight = FontWeight.Bold,
             fontSize = 7.8.sp,
             letterSpacing = 0.4.sp,
@@ -1491,7 +1524,7 @@ private fun GraphStatCard(
         )
         Text(
             text = unit,
-            color = Color(0xFF64748B),
+            color = p.textMuted,
             fontSize = 7.5.sp,
             maxLines = 1
         )
@@ -1505,19 +1538,37 @@ private fun ChartToolIconBtn(
     enabled: Boolean,
     onClick: () -> Unit
 ) {
+    val p = LocalGigaPowerPalette.current
+    val isDark = p.isDark
+    val bg = if (isDark) {
+        if (enabled) p.inset else p.canvas
+    } else {
+        if (enabled) Color(0xFFF1F6FB) else Color(0xFFF8FAFC)
+    }
+    val borderColor = if (isDark) {
+        if (enabled) p.border else p.border.copy(alpha = 0.45f)
+    } else {
+        if (enabled) Color(0xFFCBDCEB) else Color(0xFFE2E8F0)
+    }
+    val tintColor = if (enabled) {
+        if (isDark) p.accent else Color(0xFF0E7490)
+    } else {
+        if (isDark) p.textMuted.copy(alpha = 0.45f) else Color(0xFF94A3B8)
+    }
+
     Box(
         modifier = Modifier
             .size(26.dp)
             .clip(RoundedCornerShape(8.dp))
-            .background(if (enabled) Color(0xFFF1F6FB) else Color(0xFFF8FAFC))
-            .border(1.dp, if (enabled) Color(0xFFCBDCEB) else Color(0xFFE2E8F0), RoundedCornerShape(8.dp))
+            .background(bg)
+            .border(1.dp, borderColor, RoundedCornerShape(8.dp))
             .clickable(enabled = enabled, onClick = onClick),
         contentAlignment = Alignment.Center
     ) {
         Icon(
             imageVector = icon,
             contentDescription = desc,
-            tint = if (enabled) Color(0xFF0E7490) else Color(0xFF94A3B8),
+            tint = tintColor,
             modifier = Modifier.size(15.dp)
         )
     }
@@ -1870,6 +1921,7 @@ private fun EmptyOrUnavailableChartBox(
     title: String,
     subtitle: String
 ) {
+    val p = LocalGigaPowerPalette.current
     Box(
         modifier = Modifier
             .fillMaxWidth()
@@ -1887,13 +1939,13 @@ private fun EmptyOrUnavailableChartBox(
             Icon(imageVector = icon, contentDescription = null, tint = iconColor, modifier = Modifier.size(24.dp))
             Text(
                 text = title,
-                color = Color(0xFF0F172A),
+                color = p.textPrimary,
                 fontWeight = FontWeight.SemiBold,
                 fontSize = 12.5.sp
             )
             Text(
                 text = subtitle,
-                color = Color(0xFF64748B),
+                color = p.textMuted,
                 fontSize = 10.sp,
                 lineHeight = 14.sp
             )
@@ -1903,6 +1955,7 @@ private fun EmptyOrUnavailableChartBox(
 
 @Composable
 private fun LegendDot(color: Color, label: String) {
+    val p = LocalGigaPowerPalette.current
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp)
@@ -1915,7 +1968,7 @@ private fun LegendDot(color: Color, label: String) {
         )
         Text(
             text = label,
-            color = Color(0xFF475569),
+            color = p.textMuted,
             fontSize = 9.sp,
             fontWeight = FontWeight.Medium
         )
