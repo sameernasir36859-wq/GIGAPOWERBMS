@@ -779,9 +779,11 @@ private fun EstimatedRuntimeHeroCard(
                             maxLines = 1
                         )
                         Text(
-                            text = sc.loadPowerW?.let {
-                                String.format(Locale.US, "%.0f W · 0%: %s", it, BatteryAnalyticsEngine.formatRuntimeHours(sc.runtimeToDepletionHours))
-                            } ?: (sc.unavailableReason ?: "--"),
+                            text = formatRuntimeScenarioSummary(
+                                loadPowerW = sc.loadPowerW,
+                                runtimeToDepletionHours = sc.runtimeToDepletionHours,
+                                unavailableReason = sc.unavailableReason
+                            ),
                             color = p.textMuted,
                             fontFamily = FontFamily.Monospace,
                             fontSize = 7.5.sp,
@@ -2140,6 +2142,17 @@ private fun InfoBannerBox(text: String, accent: Color, p: GigaPowerPalette) {
         Icon(Icons.Rounded.Info, contentDescription = null, tint = accent, modifier = Modifier.size(15.dp))
         Text(text, color = p.textMuted, fontSize = 10.sp, lineHeight = 14.sp)
     }
+}
+
+internal fun formatRuntimeScenarioSummary(
+    loadPowerW: Double?,
+    runtimeToDepletionHours: Double?,
+    unavailableReason: String?
+): String {
+    val safePower = loadPowerW?.takeIf { it.isFinite() } ?: return unavailableReason ?: "--"
+    val watts = String.format(Locale.US, "%.0f", safePower)
+    val depletion = BatteryAnalyticsEngine.formatRuntimeHours(runtimeToDepletionHours)
+    return "$watts W · 0%: $depletion"
 }
 
 private fun formatCompactEnergyNum(wh: Double): String =
